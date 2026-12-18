@@ -1,8 +1,10 @@
 """Reading every sorter folder layout the lab has produced, and refusing the ones that can't be trusted."""
 
 import numpy as np
+import pandas as pd
 import pytest
 
+from tank_lab_to_nwb.ephys.convert_session import resolve_sorter_folder
 from tank_lab_to_nwb.ephys.sorting import (
     SortingError,
     check_folder,
@@ -143,11 +145,15 @@ def test_mismatched_lengths_are_refused(tmp_path):
 
 
 def test_find_sorter_folders_includes_non_kilosort(tmp_path):
-    for name in ("kilosort3_output", "kilosort4_output", "mountainsort5_output"):
+    for name in ("kilosort3_output", "kilosort4_jf_rerun", "mountainsort5_output"):
         phy_folder(tmp_path / name)
     (tmp_path / "ibl_data").mkdir()
-    assert [p.name for p in find_sorter_folders(tmp_path)] == ["kilosort3_output", "kilosort4_output", "mountainsort5_output"]
-    with pytest.raises(SortingError, match="no \\*_output"):
+    assert [p.name for p in find_sorter_folders(tmp_path)] == [
+        "kilosort3_output",
+        "kilosort4_jf_rerun",
+        "mountainsort5_output",
+    ]
+    with pytest.raises(SortingError, match="no sorter folder"):
         find_sorter_folders(tmp_path / "ibl_data")
 
 
@@ -162,9 +168,12 @@ def test_ibl_data_of_another_sorting_is_left_out(tmp_path):
     assert any(column.name.startswith("ibl_") for column in read_sorting(job / "kilosort4_output").columns)
 
 
-def test_kilosort4s_own_cluster_group_copy_is_not_curation(tmp_path):
+@pytest.mark.parametrize("separate_kslabel", [True, False])
+def test_kilosort4s_own_cluster_group_copy_is_not_curation(tmp_path, separate_kslabel):
     folder, _, _ = phy_folder(tmp_path / "kilosort4_output")
     (folder / "cluster_group.tsv").write_text((folder / "cluster_KSLabel.tsv").read_text())
+    if not separate_kslabel:
+        (folder / "cluster_KSLabel.tsv").unlink()
     result = read_sorting(folder)
     assert "curated_group" not in {column.name for column in result.columns}
     assert any("holds no curation" in note for note in result.notes)
@@ -188,3 +197,42 @@ def test_older_phy_cluster_info_with_an_id_column(tmp_path):
     result = read_sorting(folder)
     assert _column(result, "curated_group")[0] == "noise"
     assert "cluster_info.tsv" in result.files
+
+
+@pytest.mark.parametrize("extension", ["csv", "parquet"])
+def test_bombcell_joins_by_cluster_id(tmp_path, extension):
+    sorter, _, ids = phy_folder(tmp_path / "kilosort4_jf_rerun", curated=True)
+    bombcell = tmp_path / "bombcell_jf_rerun"
+    bombcell.mkdir()
+    (sorter / "cluster_bc_unitType.tsv").write_text(
+        f"cluster_id\tbc_unitType\n{ids[3]}\tNON-SOMA\n{ids[0]}\tGOOD\n{ids[1]}\tMUA\n{ids[2]}\tNOISE\n"
+    )
+    table = pd.DataFrame({"phy_clusterID": [ids[3], ids[0]], "presenceRatio": [0.25, 1.0]})
+    path = bombcell / f"templates._bc_qMetrics.{extension}"
+    if extension == "csv":
+        table.to_csv(path)
+    else:
+        table.to_parquet(path)
+    result = read_sorting(resolve_sorter_folder(tmp_path))
+    assert list(_column(result, "bombcell_label")) == ["GOOD", "MUA", "NOISE", "NON-SOMA", ""]
+    np.testing.assert_equal(_column(result, "bombcell_presenceRatio"), [1.0, np.nan, np.nan, 0.25, np.nan])
+    assert _column(result, "ks_label")[0] == "good"
+    assert _column(result, "curated_group")[0] == "noise"
+    assert str(path.relative_to(tmp_path)) in result.files
+    assert "cluster_bc_unitType.tsv" not in result.ignored
+
+
+def test_multiple_sorter_and_bombcell_folders_require_explicit_selection(tmp_path):
+    sorter, _, ids = phy_folder(tmp_path / "kilosort4_jf_rerun")
+    phy_folder(tmp_path / "kilosort4_original")
+    with pytest.raises(SortingError, match="several sorter folders.*kilosort4_jf_rerun.*kilosort4_original"):
+        resolve_sorter_folder(tmp_path)
+    assert resolve_sorter_folder(sorter) == sorter
+    for name, label in (("bombcell_jf_rerun", "GOOD"), ("bombcell_original", "NOISE")):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "cluster_bc_unitType.tsv").write_text(f"cluster_id\tbc_unitType\n{ids[0]}\t{label}\n")
+    with pytest.raises(SortingError, match="ambiguous Bombcell folder.*--bombcell"):
+        read_sorting(sorter)
+    result = read_sorting(sorter, tmp_path / "bombcell_jf_rerun")
+    assert _column(result, "bombcell_label")[0] == "GOOD"

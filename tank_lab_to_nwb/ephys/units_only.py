@@ -53,7 +53,9 @@ def find_sorted_binary(sorted_probe, given=None):
     return candidate
 
 
-def build_units_only_nwbfile(sorter_folders, subject_id, session_id, binaries=None, metadata=None):
+def build_units_only_nwbfile(
+    sorter_folders, subject_id, session_id, binaries=None, metadata=None, *, bombcell_folders=None
+):
     """The NWB file of units only, and what was prepared for it."""
     if not subject_id or not session_id:
         raise UnitsOnlyError("a units-only file needs subject_id and session_id from the caller: a sorter folder doesn't say whose or which session it is")
@@ -61,7 +63,7 @@ def build_units_only_nwbfile(sorter_folders, subject_id, session_id, binaries=No
     metadata = metadata or {}
     prepared, clock_rows, starts = [], [], []
     for name, folder in sorter_folders.items():
-        sorted_probe = read_sorting(folder)
+        sorted_probe = read_sorting(folder, (bombcell_folders or {}).get(name))
         binary = find_sorted_binary(sorted_probe, binaries.get(name))
         stream = sg.open_stream(binary)
         if probe_name(binary) != name:
@@ -140,8 +142,12 @@ def verify_units_only(units, nwbfile_path):
     return checked
 
 
-def write_units_only(sorter_folders, nwbfile_path, subject_id, session_id, binaries=None, metadata=None):
-    nwbfile, units = build_units_only_nwbfile(sorter_folders, subject_id, session_id, binaries, metadata)
+def write_units_only(
+    sorter_folders, nwbfile_path, subject_id, session_id, binaries=None, metadata=None, *, bombcell_folders=None
+):
+    nwbfile, units = build_units_only_nwbfile(
+        sorter_folders, subject_id, session_id, binaries, metadata, bombcell_folders=bombcell_folders
+    )
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(nwbfile)
     return units, verify_units_only(units, nwbfile_path)

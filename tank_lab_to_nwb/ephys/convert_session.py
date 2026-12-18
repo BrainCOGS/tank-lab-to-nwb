@@ -6,8 +6,10 @@ Usage: python -m tank_lab_to_nwb.ephys.convert_session <log.mat> <raw run folder
 --units-only writes the units of a sorting nothing ties to a recording or to behavior, on the sorted binary's own clock,
 and says so in the file (units_only.py). It's only done when asked for; the session converter never falls back to it.
 
-A sorter folder is the one holding spike_times.npy (`kilosort_output`, `kilosort4_output`, ...); a job folder holding
-exactly one such folder is accepted too. Only the raw folder's sync file and short windows of each AP file's SY channel
+A sorter folder holds spike_times.npy (e.g. `kilosort4_jf_rerun`). A job folder with one such child is also accepted.
+Bombcell labels can be exported alongside the sorter files. The quality metrics table can be there or in a sibling
+`bombcell*` folder. Use --bombcell imec<N>=<folder> to select a specific Bombcell output for either conversion mode.
+Only the raw folder's sync file and short windows of each AP file's SY channel
 are read, never the AP samples. Behavior and spikes go on the recording's clock by the lab's rule; --probe-clock and
 --iteration-time choose the two departures from it (docs/ephys-timing.md). Raw SpikeGLX bands go in the same file on the
 same clock: LF by default, AP with --raw-bands ap lf, none with --raw-bands (empty), and --raw-folder takes them from a
@@ -71,7 +73,7 @@ def _kind(raw_bands):
 
 
 def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata=None, name=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None):
+            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None):
     """Convert, verify and report, and return the path of the file. See docs/ephys-timing.md for the two clock choices.
 
     `raw_bands` ("ap", "lf") are written from `raw_from` (default `raw_folder`) with the sync edges; see docs/ephys-raw.md.
@@ -85,11 +87,11 @@ def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{name or Path(log).stem}_{_kind(raw_bands)}.nwb"
     return convert_to_file(log, raw_folder, path, sorter_folders, session_date=session_date, metadata=metadata, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed,
-                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset)
+                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders)
 
 
 def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, metadata=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None):
+                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None):
     """What `convert` does, writing exactly `path` (its folder must exist), with the report beside it as `<stem>.report.json`.
 
     `sync_timestamps`, per-iteration times computed elsewhere (such as the DB's), are checked against the iteration
@@ -103,7 +105,7 @@ def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, me
     raw_bands = tuple(raw_bands or ())
     raw = dict(bands=raw_bands, raw_folder=raw_from, sync_edges=sync_edges, max_seconds=raw_max_seconds) if raw_bands or sync_edges else None
     raw_notes = {}
-    prepared = write_ephys_nwbfile(sync, sorter_folders, path, metadata, raw=raw, raw_notes=raw_notes)
+    prepared = write_ephys_nwbfile(sync, sorter_folders, path, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders)
     checked = verify_ephys(sync, prepared, path)
     if raw is not None:
         checked["raw"] = verify_raw_ephys(path, sync, {probe.name: probe.electrodes.rows for probe, _ in prepared}, **raw)
@@ -143,13 +145,17 @@ def check_sync_timestamps(sync, given):
     return dict(agrees=True, iterations=int(given.size), max_difference_seconds=float(difference.max(initial=0.0)), max_difference_samples=samples, tolerance_samples=1.0, compared_before_shift_seconds=float(sync.clock.shift))
 
 
-def convert_units_only(output, sorter_folders, subject_id, session_id, binaries=None, metadata=None, name=None):
+def convert_units_only(
+    output, sorter_folders, subject_id, session_id, binaries=None, metadata=None, name=None, *, bombcell_folders=None
+):
     """Write units alone, on the sorted binary's own clock, verify them, and return the path. See units_only.py."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     sorter_folders = {probe: resolve_sorter_folder(folder) for probe, folder in sorter_folders.items()}
     path = output / f"{name or session_id}_unitsonly.nwb"
-    units, checked = write_units_only(sorter_folders, path, subject_id, session_id, binaries, metadata)
+    units, checked = write_units_only(
+        sorter_folders, path, subject_id, session_id, binaries, metadata, bombcell_folders=bombcell_folders
+    )
     report = dict(units_only=True, clock=CLOCK, tied_to=TIED_TO, verified=checked, probes={probe.name: dict(sorter=probe.sorted.sorter, version=probe.sorted.sorter_version, evidence=probe.sorted.sorter_evidence, units=int(probe.sorted.unit_ids.size), spikes=int(probe.counts.sum()), files=probe.sorted.files, notes=probe.sorted.notes, ignored=probe.sorted.ignored, sample_origin_check=how) for probe, how in units})
     path.with_suffix(".report.json").write_text(json.dumps(report, indent=1, default=str))
     return path
@@ -171,8 +177,25 @@ def main_units_only(argv):
     parser.add_argument("--session-id", required=True, help="Session id for the file.")
     parser.add_argument("--binary", type=_probe_folder, action="append", default=[], help="imec<N>=<ap.bin the sorter read>, when its files don't name one that exists.")
     parser.add_argument("--name", help="Stem of the output file; default the session id.")
+    parser.add_argument(
+        "--bombcell",
+        type=_probe_folder,
+        action="append",
+        default=[],
+        help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.",
+    )
     arguments = parser.parse_args(argv)
-    print(convert_units_only(arguments.output, dict(arguments.sorted), arguments.subject, arguments.session_id, binaries=dict(arguments.binary), name=arguments.name))
+    print(
+        convert_units_only(
+            arguments.output,
+            dict(arguments.sorted),
+            arguments.subject,
+            arguments.session_id,
+            binaries=dict(arguments.binary),
+            name=arguments.name,
+            bombcell_folders=dict(arguments.bombcell),
+        )
+    )
 
 
 def session_parser():
@@ -192,6 +215,7 @@ def session_parser():
     parser.add_argument("--raw-max-seconds", type=float, help="Write only the first seconds of each raw stream (a stub).")
     parser.add_argument("--no-sync-edges", action="store_true", help="Leave out the table of every sync-line edge.")
     parser.add_argument("--dandiset", type=Path, help="Also name the file for DANDI under this folder and run dandi validate on it; a file dandi rejects is an error.")
+    parser.add_argument("--bombcell", type=_probe_folder, action="append", default=[], help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.")
     return parser
 
 
@@ -202,7 +226,7 @@ def main():
         return main_units_only(sys.argv[1:])
     arguments = session_parser().parse_args()
     print(convert(arguments.log, arguments.raw_folder, arguments.output, dict(arguments.sorted), session_date=arguments.date, name=arguments.name, probe_clock=arguments.probe_clock, iteration_time=arguments.iteration_time, allow_virmen_borrowed=arguments.allow_virmen_borrowed,
-                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset))
+                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell)))
 
 
 if __name__ == "__main__":
