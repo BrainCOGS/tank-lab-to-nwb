@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .suite2p import _plane_folders, _relative, _roots, _sources, read_plane, source_base
+from .suite2p import REGISTERED_MOVIES, _plane_folders, _relative, _roots, _sources, read_plane, source_base
 
 
 def artifact_inventory(root):
@@ -37,10 +37,10 @@ def artifact_inventory(root):
 
             entry["fields"] = {name: dict(shape=list(shape), matlab_class=kind) for name, shape, kind in whosmat(path)}
         result[_relative(path, base)] = entry
-    for path in sorted(movie for folder in _roots(root) for movie in folder.rglob("data.bin")):
+    for path in sorted(movie for folder in _roots(root) for name in REGISTERED_MOVIES for movie in folder.rglob(name)):
         result[_relative(path, base)] = dict(
             bytes=path.stat().st_size,
-            storage="excluded: registered movie stays external; sampled reconstruction evidence stored in NWB",
+            storage="excluded: registered movie stays external",
         )
     return result
 

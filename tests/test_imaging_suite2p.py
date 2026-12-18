@@ -736,3 +736,52 @@ def test_a_changed_value_in_combined_db_is_refused(run):
     np.save(combined / "db.npy", db)
     with pytest.raises(ValueError, match="combined db"):
         verify_combined(run)
+
+
+def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch):
+    from scipy.io import savemat
+
+    from tank_lab_to_nwb.imaging.suite2p import convert_suite2p, resolve_suite2p_source
+
+    mat = tmp_path / "suite2pout.mat"
+    cells = {key: np.empty((2, 1), dtype=object) for key in ("F", "Fneu", "ops", "stat")}
+    images = np.empty((3, 4, 2))
+    for index, count in enumerate((401, 400)):
+        folder = run / f"plane{index}"
+        for key in ("F", "Fneu"):
+            cells[key][index, 0] = np.load(folder / f"{key}.npy")
+        ops = np.load(folder / "db.npy", allow_pickle=True).item()
+        ops["filelist"] = np.array(ops.pop("file_list"), dtype=object)
+        ops.pop("iplane")
+        ops["xoff"] = ops["yoff"] = np.zeros(count, dtype="int32")
+        ops["h5py"] = np.empty((0, 0))
+        cells["ops"][index, 0] = ops
+        cells["stat"][index, 0] = np.load(folder / "stat.npy", allow_pickle=True)
+        images[:, :, index] = np.arange(12).reshape(3, 4) + index
+    savemat(mat, {**cells, "meanImg": images, "refImg": images + 10})
+
+    def with_log(_log, tiffs, source, output, **options):
+        return convert_suite2p(log, tiffs, source, output, file="session.mat", **options)
+
+    monkeypatch.setattr(cli, "convert_suite2p", with_log)
+    output = cli.convert("session.mat", mat, tmp_path / "out", tiffs)
+    report = json.loads(output.with_suffix(".report.json").read_text())
+    assert report["mapping"]["pixel_identity_verified"] is False
+    assert report["roi_counts"] == {"Plane0": 1, "Plane1": 1}
+    prepared = prepare_session(log, tiffs, file="session.mat")
+    assert not validate(path=output)
+    with h5py.File(output) as f:
+        ophys = f["processing/ophys"]
+        assert "Deconvolved" not in ophys
+        assert "iscell" not in ophys["ImageSegmentation/PlaneSegmentation1"]
+        assert "suite2p_frame_mapping" not in f["scratch"]
+        np.testing.assert_array_equal(ophys["Fluorescence/Plane1/data"][:, 0], _pixel_trace(1))
+        np.testing.assert_array_equal(
+            ophys["Fluorescence/Plane1/timestamps"][()], prepared.field_times(prepared.acquisition.fields[1])
+        )
+        np.testing.assert_array_equal(ophys["SummaryImages1/meanImg"][()], images[:, :, 1].T)
+    preferred = tiffs[0].parent / "suite2p"
+    preferred.symlink_to(run, target_is_directory=True)
+    assert resolve_suite2p_source(mat, tiffs) == preferred
+    (run / "plane1/iscell.npy").unlink()
+    assert resolve_suite2p_source(mat, tiffs) == mat

@@ -30,7 +30,7 @@ from .alignment import (
     session_start_shift,
     shifted_session,
 )
-from .scanimage import SPLIT_SOURCE, Acquisition, read_acquisition, read_field, read_flyback
+from .scanimage import SPLIT_SOURCE, Acquisition, read_acquisition, read_field, read_flyback, read_gating_means
 from .verify import verify_imaging
 
 COMPRESSION = dict(compression="gzip", compression_opts=4, shuffle=True)
@@ -49,6 +49,10 @@ PLACEHOLDER_IMAGING = dict(
     excitation_lambda=float("nan"),
     emission_lambda=float("nan"),
 )
+
+
+class NoBehaviorPacketsError(AlignmentError):
+    """This acquisition cannot be placed on the behavior clock."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,11 @@ def prepare_session(log, tiff_paths, file=None, allow_incomplete=False):
         log = load_log(log)
     acquisition = read_acquisition(tiff_paths, allow_incomplete=allow_incomplete)
     packets = acquisition.packets
+    if not packets["timestamp"].size:
+        raise NoBehaviorPacketsError(
+            "This acquisition has no I2C packets for behavior alignment. "
+            "Exclude dark/no-task recordings from this behavior-aligned conversion and select the in-task TIFFs."
+        )
     clock = iteration_clock(log)
     elapsed = match_packets(packets, clock)
     if np.any(np.diff(packets["timestamp"]) <= 0):
@@ -152,9 +161,9 @@ def _int32(data, field):
 def _add_scanimage_tables(nwbfile, prepared, extra_alignment_rows=()):
     acquisition, frames, packets = prepared.acquisition, prepared.acquisition.frames, prepared.acquisition.packets
     module = nwbfile.create_processing_module("ophys", "ScanImage's per-frame headers, the I2C packets that align frames to behavior, and any processed results.")
-    module.add(_table("scanimage_frames", "One row per TIFF page, in acquisition order.", [
-        ("file_index", "Row of the scanimage_files table this page is in.", _int32(frames["file_index"], "file_index")),
-        ("page_index", "0-based page within its file.", _int32(frames["page_index"], "page_index")),
+    module.add(_table("scanimage_frames", "One row per acquisition frame, in acquisition order.", [
+        ("file_index", "Row of the scanimage_files table for this frame's source.", _int32(frames["file_index"], "file_index")),
+        ("page_index", "0-based channel 1 page within its file.", _int32(frames["page_index"], "page_index")),
         ("frame_number", "frameNumbers.", _int32(frames["frame_number"], "frame_number")),
         ("acquisition_number", "acquisitionNumbers.", _int32(frames["acquisition_number"], "acquisition_number")),
         ("frame_number_acquisition", "frameNumberAcquisition.", _int32(frames["frame_number_acquisition"], "frame_number_acquisition")),
@@ -182,7 +191,7 @@ def _add_scanimage_tables(nwbfile, prepared, extra_alignment_rows=()):
     ]))
     module.add(_table("scanimage_files", "The source TIFFs and their full ScanImage metadata.", [
         ("file_name", "File name.", np.array([file.name for file in acquisition.files], dtype=object)),
-        ("n_frames", "Pages in this file.", _int32([file.n_frames for file in acquisition.files], "n_frames")),
+        ("n_frames", "Acquisition frames in this file.", _int32([file.n_frames for file in acquisition.files], "n_frames")),
         ("software", "The first page's Software tag: all ScanImage settings.", np.array([file.software for file in acquisition.files], dtype=object)),
         ("artist", "The first page's Artist tag: the ROI groups, as JSON.", np.array([file.artist for file in acquisition.files], dtype=object)),
     ]))
@@ -282,11 +291,31 @@ def _add_planes(nwbfile, prepared, imaging, max_frames_per_plane):
     version = "an unknown version" if layout.version == "unknown" else layout.version
     device = Device(name="Microscope", description=f"Two-photon microscope run by ScanImage {version}.")
     nwbfile.add_device(device)
-    channel = OpticalChannel(name="OpticalChannel", description="Channel 1, the only saved channel.", emission_lambda=imaging["emission_lambda"])
+    channel = OpticalChannel(
+        name="OpticalChannel", description="ScanImage channel 1.", emission_lambda=imaging["emission_lambda"]
+    )
     for field in prepared.acquisition.fields:
         _add_field(nwbfile, prepared, field, channel, device, imaging, max_frames_per_plane)
     for plane in range(layout.n_planes):
         _add_flyback(nwbfile, prepared, plane, max_frames_per_plane)
+
+
+def _add_gating_trace(nwbfile, prepared, limit=None):
+    acquisition = prepared.acquisition
+    if acquisition.gating_offsets is None:
+        return
+    # A stub keeps the same frame prefix across imaging and gating.
+    count = _limited(prepared.frame_times.size, None if limit is None else limit * acquisition.layout.n_planes)
+    nwbfile.add_acquisition(
+        TimeSeries(
+            name="PhotostimGating",
+            data=_compressed(read_gating_means(acquisition, np.arange(count))),
+            timestamps=_compressed(prepared.frame_times[:count]),
+            unit="a.u.",
+            description="Per-frame mean of ScanImage channel 2 (red PMT off), over the full page in acquisition order. "
+            "Mark Ioffe's preprocessing identifies gated frames with mean < -100.",
+        )
+    )
 
 
 def build_imaging_nwbfile(prepared, metadata=None, imaging=None, max_frames_per_plane=None, extra_alignment_rows=()):
@@ -299,6 +328,7 @@ def build_imaging_nwbfile(prepared, metadata=None, imaging=None, max_frames_per_
     }
     nwbfile = build_nwbfile(prepared.session, {**placeholder, **(metadata or {})})
     _add_planes(nwbfile, prepared, {**PLACEHOLDER_IMAGING, **(imaging or {})}, max_frames_per_plane)
+    _add_gating_trace(nwbfile, prepared, max_frames_per_plane)
     _add_scanimage_tables(nwbfile, prepared, extra_alignment_rows)
     _add_in_progress(nwbfile, prepared)
     return nwbfile

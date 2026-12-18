@@ -328,8 +328,11 @@ def alignment_rows(prepared):
             (f"roi.{field.label}.time_offset_seconds", repr(field.time_offset), TIME_OFFSET[acquisition.source]),
         )
     ]
+    source_meaning = SOURCE_MEANING[acquisition.source]
+    if acquisition.gating_offsets is not None:
+        source_meaning = "Channel 1 pages, pixel for pixel. Channel 2 is stored as the per-page mean in PhotostimGating."
     return [
-        ("acquisition.source", acquisition.source, SOURCE_MEANING[acquisition.source]),
+        ("acquisition.source", acquisition.source, source_meaning),
         ("acquisition.completeness", acquisition.completeness, "Whether these TIFFs are the whole acquisition, as far as they can show."),
         *rois,
         *([("acquisition.split_packet_changes", str(acquisition.split_packet_changes), "I2C packets whose time the splitter changed, because they shared their frame's time. The lowest ROI's rounded value is the one stored and fit.")] if acquisition.source == SPLIT_SOURCE else []),

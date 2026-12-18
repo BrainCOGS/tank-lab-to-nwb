@@ -14,6 +14,7 @@ from ..virmen.coerce import coerce
 from .scanimage import _FILE_NAME, _SPLIT_NAME, SPLIT_SOURCE
 
 
+REGISTERED_MOVIES = ("data.bin", "data_chan2.bin")
 REGISTRATION_SERIES = ("xoff", "yoff", "corrXY", "xoff1", "yoff1", "corrXY1", "badframes", "badframes0")
 TRACE_SERIES = (("Fluorescence", "F"), ("Neuropil", "Fneu"), ("Deconvolved", "spks"))
 SUMMARY_IMAGES = ("meanImg", "meanImgE", "max_proj", "Vcorr", "refImg", "meanImg_crop")
@@ -54,28 +55,53 @@ def read_plane(folder):
         )
     if (folder / "ops.npy").exists():
         ops = _npy(folder, "ops")
-        # Pre-1.0 Suite2p leaves iplane out of a run with one plane and one ROI, where plane0 is the only plane. The
-        # settings table keeps ops as recorded, without it.
-        one_field = ops.get("nplanes") == 1 and int(ops.get("nrois") or 1) == 1
-        missing = [key for key in PRE_1_0_REQUIRED if key not in ops and not (key == "iplane" and one_field)]
-        if missing:
-            raise ValueError(f"{folder}: a pre-1.0 Suite2p plane folder (ops.npy, no db.npy) whose ops lack {', '.join(missing)}, so it can't be placed and checked")
-        reg = {key: ops[key] for key in (*REGISTRATION_SERIES, "meanImg", "meanImgE", "refImg", "meanImg_crop", "xrange", "yrange") if key in ops}
-        detect = {key: ops[key] for key in ("max_proj", "Vcorr") if key in ops}
-        db = dict(
-            file_list=list(ops["filelist"]),
-            **{key: ops[key] for key in ("nframes", "Ly", "Lx", "nplanes", "frames_per_file")},
-            iplane=ops.get("iplane", 0),
-            **{key: ops.get(key) for key in ("nrois", "iroi", "lines", "dy", "dx")},
-        )
-        settings = {
-            key: value
-            for key, value in ops.items()
-            if key not in reg and key not in detect and not (isinstance(value, np.ndarray) and value.size > SETTINGS_ARRAY_LIMIT)
-        }
-        return dict(layout="pre-1.0", db=db, settings=settings, registration=ops, allow_overlap=ops.get("allow_overlap", False),
-                    reg_outputs=reg, detect_outputs=detect, version=ops.get("suite2p_version"))
+        # Mark's older runs leave iplane out even for multiplane stacks. A plane folder is unambiguous
+        # when there is one ROI per depth. Keep the original ops in the settings and archive.
+        match = _PLANE_FOLDER.fullmatch(folder.name)
+        default_plane = int(match[1]) if match and int(ops.get("nrois") or 1) == 1 else None
+        return _legacy_metadata(ops, folder, default_plane=default_plane)
     raise ValueError(f"{folder}: neither db.npy (Suite2p 1.x) nor ops.npy (Suite2p before 1.0), so it isn't a Suite2p plane folder this can read")
+
+
+def _legacy_metadata(ops, folder, layout="pre-1.0", default_plane=None):
+    if default_plane is None and ops.get("nplanes") == 1 and int(ops.get("nrois") or 1) == 1:
+        default_plane = 0
+    missing = [
+        key for key in PRE_1_0_REQUIRED if key not in ops and not (key == "iplane" and default_plane is not None)
+    ]
+    if missing:
+        raise ValueError(
+            f"{folder}: a pre-1.0 Suite2p plane folder (ops.npy, no db.npy) whose ops lack {', '.join(missing)}, so it can't be placed and checked"
+        )
+    reg = {
+        key: ops[key]
+        for key in (*REGISTRATION_SERIES, "meanImg", "meanImgE", "refImg", "meanImg_crop", "xrange", "yrange")
+        if key in ops
+    }
+    detect = {key: ops[key] for key in ("max_proj", "Vcorr") if key in ops}
+    db = dict(
+        file_list=list(ops["filelist"]),
+        **{key: ops[key] for key in ("nframes", "Ly", "Lx", "nplanes", "frames_per_file")},
+        iplane=ops.get("iplane", default_plane),
+        **{key: ops.get(key) for key in ("nrois", "iroi", "lines", "dy", "dx")},
+    )
+    settings = {
+        key: value
+        for key, value in ops.items()
+        if key not in reg
+        and key not in detect
+        and not (isinstance(value, np.ndarray) and value.size > SETTINGS_ARRAY_LIMIT)
+    }
+    return dict(
+        layout=layout,
+        db=db,
+        settings=settings,
+        registration=ops,
+        allow_overlap=ops.get("allow_overlap", False),
+        reg_outputs=reg,
+        detect_outputs=detect,
+        version=ops.get("suite2p_version"),
+    )
 
 
 SPLIT_COPY = "split copy of the given TIFFs: negatives set to 0, as uint16"
@@ -99,6 +125,8 @@ class Suite2pPlane:
 
     @property
     def input(self):
+        if self.meta and self.meta["layout"] == "mark-mat":
+            return "TIFF sequence from MATLAB ops.filelist and frames_per_file"
         return SPLIT_COPY if self.split_copy else SAME_PIXELS
 
     @property
@@ -121,8 +149,55 @@ def _roots(roots):
     return roots
 
 
+def _mat_source(roots):
+    paths = _roots(roots)
+    mats = [path for path in paths if path.suffix.lower() == ".mat"]
+    if mats and len(paths) != 1:
+        raise ValueError("give one suite2pout.mat or one or more Suite2p folders")
+    return mats[0].resolve() if mats else None
+
+
+def resolve_suite2p_source(roots, tiffs):
+    """Prefer the standard, complete per-plane folder adjacent to a Mark acquisition."""
+    mat = _mat_source(roots)
+    if mat is None:
+        return roots
+    parents = {Path(tiff).resolve().parent for tiff in tiffs}
+    if len(parents) == 1:
+        parent = parents.pop()
+        for candidate in (parent / "suite2pout" / "suite2p", parent / "suite2p"):
+            if not (candidate / "plane0").is_dir():
+                continue
+            folders = _plane_folders(candidate)
+            if not all((folder / "ops.npy").is_file() or (folder / "db.npy").is_file() for folder in folders.values()):
+                continue
+            required = ("F", "Fneu", "spks", "stat", "iscell")
+            if not all((folder / f"{key}.npy").is_file() for folder in folders.values() for key in required):
+                continue
+            first = read_plane(folders[0])["db"]
+            expected = int(first["nplanes"]) * int(first.get("nrois") or 1)
+            if set(folders) == set(range(expected)):
+                return candidate
+    return mat
+
+
+def _plane_source_label(plane, base):
+    if plane.meta["layout"] == "mark-mat":
+        return f"{plane.folder.name}:plane{plane.field.plane}"
+    return _relative(plane.folder, base)
+
+
+def _plane_settings_prefix(plane, base):
+    if plane.meta["layout"] == "mark-mat":
+        return f"plane{plane.field.plane}"
+    return _settings_prefix(plane.folder, base)
+
+
 def source_base(roots):
     """The folder that source paths are relative to: the one Suite2p folder, or what several have in common."""
+    mat = _mat_source(roots)
+    if mat is not None:
+        return mat.parent
     roots = _roots(roots)
     return roots[0] if len(roots) == 1 else Path(os.path.commonpath([root.resolve() for root in roots]))
 
@@ -251,6 +326,17 @@ def _read_files(acquisition, plane):
     return list(range(len(acquisition.files)))
 
 
+def _validate_roi_masks(stat, db, folder, where):
+    for roi in stat:
+        x = coerce(roi["xpix"], "int32", file=folder, field="xpix")
+        y = coerce(roi["ypix"], "int32", file=folder, field="ypix")
+        coerce(roi["lam"], "float32", file=folder, field="lam")
+        if not len(x) or x.shape != y.shape or x.shape != np.shape(roi["lam"]):
+            raise ValueError(f"{where}: empty or inconsistent ROI pixels")
+        if np.any((x < 0) | (x >= db["Lx"]) | (y < 0) | (y >= db["Ly"])) or not np.all(np.isfinite(roi["lam"])):
+            raise ValueError(f"{where}: invalid ROI pixels/weights")
+
+
 def load_suite2p(roots, prepared):
     """Validate counts and geometry against TIFF headers; never use combined's padded traces.
 
@@ -258,6 +344,12 @@ def load_suite2p(roots, prepared):
     NumPy object files must come from a trusted run: loading them executes pickle.
     """
     acquisition = prepared.acquisition
+    roots = resolve_suite2p_source(roots, [file.path for file in acquisition.files])
+    mat = _mat_source(roots)
+    if mat is not None:
+        from .suite2p_mat import load_mark_export
+
+        return load_mark_export(mat, acquisition)
     planes = []
     for source in match_planes(roots, acquisition):
         field, folder = source.field, source.folder
@@ -288,14 +380,7 @@ def load_suite2p(roots, prepared):
         for key in REGISTRATION_SERIES:
             if key in data["reg_outputs"] and data["reg_outputs"][key].shape[0] != nframes:
                 raise ValueError(f"{where}: {key} frame count differs")
-        for roi in data["stat"]:
-            x = coerce(roi["xpix"], "int32", file=folder, field="xpix")
-            y = coerce(roi["ypix"], "int32", file=folder, field="ypix")
-            coerce(roi["lam"], "float32", file=folder, field="lam")
-            if not len(x) or x.shape != y.shape or x.shape != np.shape(roi["lam"]):
-                raise ValueError(f"{where}: empty or inconsistent ROI pixels")
-            if np.any((x < 0) | (x >= db["Lx"]) | (y < 0) | (y >= db["Ly"])) or not np.all(np.isfinite(roi["lam"])):
-                raise ValueError(f"{where}: invalid ROI pixels/weights")
+        _validate_roi_masks(data["stat"], db, folder, where)
         data["source"] = source
         planes.append(data)
     return planes
@@ -318,7 +403,12 @@ def _json_value(value):
 
 def _sources(roots):
     """All artifacts of one or several Suite2p folders, including combined and MATLAB duplicates; registered movies stay external."""
-    return sorted(p for root in _roots(roots) for p in root.rglob("*") if p.is_file() and p.name != "data.bin")
+    mat = _mat_source(roots)
+    if mat is not None:
+        return [mat]
+    return sorted(
+        p for root in _roots(roots) for p in root.rglob("*") if p.is_file() and p.name not in REGISTERED_MOVIES
+    )
 
 
 def _relative(path, base):
@@ -413,7 +503,7 @@ def read_companion(raw_nwb, prepared):
         identifier=identifier,
         sha256=digest.hexdigest(),
         relation="Raw frames of the same acquisition, on the same clock. When this file was written, that file's session_start_time, "
-        "scanimage.epoch, TIFF names and page counts, every frame's number, ScanImage time and session time, and each field's frame times matched this one's.",
+        "scanimage.epoch, TIFF names and frame counts, every frame's number, ScanImage time and session time, and each field's frame times matched this one's.",
     )
 
 
@@ -446,8 +536,17 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     from pynwb.image import GrayscaleImage
     from pynwb.ophys import Fluorescence, ImageSegmentation, OpticalChannel, RoiResponseSeries
     from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
-    from .convert import PLACEHOLDER_IMAGING, _add_in_progress, _add_scanimage_tables, _table, COMPRESSION
+    from .convert import (
+        PLACEHOLDER_IMAGING,
+        _add_gating_trace,
+        _add_in_progress,
+        _add_scanimage_tables,
+        _table,
+        COMPRESSION,
+    )
 
+    root = resolve_suite2p_source(root, [file.path for file in prepared.acquisition.files])
+    is_mat = _mat_source(root) is not None
     planes = load_suite2p(root, prepared)
     base = source_base(root)
     nwb = build_nwbfile(
@@ -462,11 +561,11 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     bidiphase = sorted({repr(data["source"].meta["registration"].get("do_bidiphase")) for data in planes})
     versions = sorted({str(data["source"].meta["version"]) for data in planes})
     several = any(data["source"].field.label != f"Plane{data['source'].field.plane}" for data in planes)
-    nwb.notes = (
+    notes = (
         "Companion to the raw TIFF NWB conversion of this acquisition: both use prepare_session, the same behavior, "
         "session-start shift and frame-time fit. Raw pixels are external and are not duplicated here. "
         "Per-plane Suite2p folders define lengths; combined contains padded display traces. "
-        "Original Suite2p artifacts except data.bin are preserved byte-for-byte in scratch; object NPY files require a trusted pickle reader. "
+        "Original Suite2p artifacts except registered movies are preserved byte-for-byte in scratch; object NPY files require a trusted pickle reader. "
         f"registration.do_bidiphase is {' or '.join(bidiphase)} in the Suite2p settings. Suite2p version: {', '.join(versions)}. "
         + (
             "Each field, one ROI on one plane, has its own ImagingPlane, PlaneSegmentation and response series, named Plane<p>Roi<r>; "
@@ -474,15 +573,24 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             if several
             else ""
         )
-        + "Files of this acquisition share session_start_time, scanimage.epoch, the scanimage_files names and page counts, and the scanimage_frames numbers and times; "
+        + "Files of this acquisition share session_start_time, scanimage.epoch, the scanimage_files names and frame counts, and the scanimage_frames numbers and times; "
         "processing/ophys/scanimage_alignment names the raw file in its companion rows, when it was given."
     )
+    if is_mat:
+        notes = (
+            "Source: Mark Ioffe's suite2pout.mat. The exported masks and mean/reference images use his inter-plane "
+            "registration shifts and ROI filtering. The export supplies F and Fneu. Cell classifications, "
+            "deconvolved activity and the registered movie are unavailable. The MATLAB source is archived byte-for-byte. "
+            "TIFF file order and per-file counts were checked against ops; pixel-level frame identity was not tested."
+        )
+    nwb.notes = notes
+    _add_gating_trace(nwb, prepared)
     _add_scanimage_tables(nwb, prepared, _companion_rows(companion))
     _add_in_progress(nwb, prepared)
     module = nwb.processing["ophys"]
     segmentation = ImageSegmentation()
     module.add(segmentation)
-    containers = {key: Fluorescence(name=key) for key in ("Fluorescence", "Neuropil", "Deconvolved")}
+    containers = {name: Fluorescence(name=name) for name, key in TRACE_SERIES if key in planes[0]}
     for container in containers.values():
         module.add(container)
     device = Device(
@@ -503,7 +611,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
         imaging_plane = nwb.create_imaging_plane(
             name=f"ImagingPlane{suffix}",
             optical_channel=OpticalChannel(
-                name=f"OpticalChannel{suffix}", description="Only saved channel.", emission_lambda=float("nan")
+                name=f"OpticalChannel{suffix}", description="ScanImage channel 1.", emission_lambda=float("nan")
             ),
             description=_imaging_plane_text(field, layout),
             device=device,
@@ -516,18 +624,19 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             name=f"PlaneSegmentation{suffix}",
             imaging_plane=imaging_plane,
             id=ElementIdentifiers(name="id", data=np.array([], dtype="int64")),
-            description="Every Suite2p ROI, including rejected cells. Full-frame x=column, y=row. stat_* columns are JSON source values; native dtype is preserved in the source archive.",
+            description="Every ROI in the selected source. Full-frame x=column, y=row. stat_* columns are JSON source values; native dtype is preserved in the source archive.",
         )
-        ps.add_column(
-            "iscell",
-            "Suite2p classifier decision; no ROI filtering.",
-            data=[] if len(data["stat"]) else np.array([], dtype=bool),
-        )
-        ps.add_column(
-            "cell_probability",
-            "Suite2p classifier probability.",
-            data=[] if len(data["stat"]) else np.array([], dtype="float64"),
-        )
+        if "iscell" in data:
+            ps.add_column(
+                "iscell",
+                "Suite2p classifier decision; no ROI filtering.",
+                data=[] if len(data["stat"]) else np.array([], dtype=bool),
+            )
+            ps.add_column(
+                "cell_probability",
+                "Suite2p classifier probability.",
+                data=[] if len(data["stat"]) else np.array([], dtype="float64"),
+            )
         stat_keys = sorted(set().union(*(set(roi) for roi in data["stat"])))
         for key in stat_keys:
             ps.add_column(
@@ -537,10 +646,14 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             # Explicit integer fields and float32 weights avoid HDMF silently casting tuple floats to uint32.
             mask = np.empty(len(roi["xpix"]), dtype=[("x", "uint32"), ("y", "uint32"), ("weight", "float32")])
             mask["x"], mask["y"], mask["weight"] = roi["xpix"], roi["ypix"], roi["lam"]
+            classification = {}
+            if "iscell" in data:
+                classification = dict(
+                    iscell=bool(data["iscell"][index, 0]), cell_probability=float(data["iscell"][index, 1])
+                )
             ps.add_roi(
                 pixel_mask=[(np.uint32(x), np.uint32(y), np.float32(w)) for x, y, w in mask],
-                iscell=bool(data["iscell"][index, 0]),
-                cell_probability=float(data["iscell"][index, 1]),
+                **classification,
                 **{f"stat_{k}": _json_value(roi[k]) if k in roi else "" for k in stat_keys},
             )
         times = prepared.field_times(field)
@@ -549,6 +662,8 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
                 region=list(range(len(data["stat"]))), description="All ROIs in source order."
             )
             for name, key in TRACE_SERIES:
+                if key not in data:
+                    continue
                 containers[name].add_roi_response_series(
                     RoiResponseSeries(
                         name=field.label,
@@ -600,7 +715,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
                         description=f"Suite2p registration {key}, unchanged; bad frames remain in all traces and timestamps.",
                     )
                 )
-        field_rows.append((field, source, _relative(source.folder, base)))
+        field_rows.append((field, source, _plane_source_label(source, base)))
     setting_rows = []
 
     def add_settings(prefix, values):
@@ -612,7 +727,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
                 setting_rows.append((name, _json_value(value)))
 
     for data in planes:
-        add_settings(_settings_prefix(data["source"].folder, base), data["settings"])
+        add_settings(_plane_settings_prefix(data["source"], base), data["settings"])
     module.add(
         _table(
             "suite2p_settings",
@@ -684,7 +799,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     module.add(
         _table(
             "source_inventory",
-            "Byte-exact source artifacts in scratch. Only data.bin is excluded (registered movie remains external). Combined and Fall.mat are archived as provenance, never used as trace sources.",
+            "Byte-exact source artifacts in scratch. Registered movies remain external. Combined and Fall.mat are archived as provenance, never used as trace sources.",
             [
                 ("path", "Relative source path.", np.array([x[0] for x in inventory], dtype=object)),
                 (
@@ -705,10 +820,13 @@ def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=
     from .convert import prepare_session
 
     prepared = prepare_session(log, tiffs, file=file, allow_incomplete=allow_incomplete)
-    load_suite2p(root, prepared)
+    root = resolve_suite2p_source(root, tiffs)
     from .suite2p_mapping import prove_frame_mapping
 
-    mapping = prove_frame_mapping(prepared.acquisition, root)
+    mapping = None
+    if _mat_source(root) is None:
+        load_suite2p(root, prepared)
+        mapping = prove_frame_mapping(prepared.acquisition, root)
     companion = read_companion(raw_nwb, prepared) if raw_nwb is not None else None
     with NWBHDF5IO(str(output), "w") as io:
         io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion))
@@ -720,7 +838,14 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
     """Compare HDF5 against fresh NumPy files and independently parsed TIFF headers, exactly."""
     import h5py
     from ..virmen.verify import verify_round_trip, _check_series
-    from .verify import RoundTripError, _alignment_values, _expected_field_times, _read_headers, check_scanimage_tables
+    from .verify import (
+        RoundTripError,
+        _alignment_values,
+        _expected_field_times,
+        _read_headers,
+        check_gating_trace,
+        check_scanimage_tables,
+    )
 
     def equal(actual, expected, label):
         actual, expected = np.asarray(actual), np.asarray(expected)
@@ -732,11 +857,15 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
     verify_round_trip(prepared.session, output)
     headers = _read_headers(tiffs)
     numbers, times = headers["columns"]["frame_number"], headers["columns"]["timestamp"]
+    root = resolve_suite2p_source(root, tiffs)
     base = source_base(root)
-    planes = match_planes(root, prepared.acquisition)
+    is_mat = _mat_source(root) is not None
+    mat_planes = load_suite2p(root, prepared) if is_mat else []
+    planes = [data["source"] for data in mat_planes] if is_mat else match_planes(root, prepared.acquisition)
     with h5py.File(output) as f:
         scan = f["processing/ophys"]
         check_scanimage_tables(scan, prepared, headers, _companion_rows(companion))
+        check_gating_trace(f, prepared, headers)
         values = _alignment_values(scan["scanimage_alignment"])
         slope, intercept, offset = [float(values[f"fit.{k}"]) for k in ("slope", "intercept", "clock_offset")]
         session_times = (times - intercept) / slope + offset
@@ -748,24 +877,35 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
         ophys = f["processing/ophys"]
         fields = ophys["suite2p_fields"]
         equal(fields["field"].asstr()[()], np.array([p.field.label for p in planes], dtype=object), "suite2p_fields field")
-        equal(fields["folder"].asstr()[()], np.array([_relative(p.folder, base) for p in planes], dtype=object), "suite2p_fields folder")
+        equal(
+            fields["folder"].asstr()[()],
+            np.array([_plane_source_label(p, base) for p in planes], dtype=object),
+            "suite2p_fields folder",
+        )
         equal(fields["input"].asstr()[()], np.array([p.input for p in planes], dtype=object), "suite2p_fields input")
         equal(fields["plane"][()], [p.field.plane for p in planes], "suite2p_fields plane")
         equal(fields["roi"][()], [p.field.number for p in planes], "suite2p_fields roi")
-        for plane in planes:
+        for plane_index, plane in enumerate(planes):
             field, folder, suffix = plane.field, plane.folder, plane.suffix
             field_times = (_expected_field_times(field, headers, prepared.acquisition) - intercept) / slope + offset
-            meta = read_plane(folder)
-            stat = np.load(folder / "stat.npy", allow_pickle=True)
-            cells = np.load(folder / "iscell.npy")
+            if is_mat:
+                meta = mat_planes[plane_index]
+                stat, cells = meta["stat"], None
+            else:
+                meta = read_plane(folder)
+                stat = np.load(folder / "stat.npy", allow_pickle=True)
+                cells = np.load(folder / "iscell.npy")
             segmentation = ophys[f"ImageSegmentation/PlaneSegmentation{suffix}"]
             link = getattr(segmentation.get("imaging_plane", getlink=True), "path", None)
             if link != f"/general/optophysiology/ImagingPlane{suffix}":
                 raise RoundTripError(f"PlaneSegmentation{suffix}: its imaging plane is {link}")
             equal(segmentation["id"][()], np.arange(len(stat)), "ROI ids")
             db, reg = meta["db"], meta["reg_outputs"]
-            equal(segmentation["iscell"][()], cells[:, 0], "iscell")
-            equal(segmentation["cell_probability"][()], cells[:, 1], "probability")
+            if cells is not None:
+                equal(segmentation["iscell"][()], cells[:, 0], "iscell")
+                equal(segmentation["cell_probability"][()], cells[:, 1], "probability")
+            elif "iscell" in segmentation or "cell_probability" in segmentation or "Deconvolved" in ophys:
+                raise RoundTripError("NWB contains classification or deconvolution absent from suite2pout.mat")
             cursor = 0
             for i, roi in enumerate(stat):
                 end = int(segmentation["pixel_mask_index"][i])
@@ -780,7 +920,9 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
                     if column.startswith("stat_") and column.removeprefix("stat_") not in roi and segmentation[column].asstr()[i] != "":
                         raise RoundTripError(f"{column}: ROI {i} has no such key, but the file holds a value")
             for name, key in TRACE_SERIES:
-                source = np.load(folder / f"{key}.npy", mmap_mode="r")
+                if is_mat and key not in meta:
+                    continue
+                source = meta[key] if is_mat else np.load(folder / f"{key}.npy", mmap_mode="r")
                 if len(stat):
                     series = ophys[f"{name}/{field.label}"]
                     if series["data"].dtype != np.float32:
@@ -818,8 +960,8 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
         stored = dict(zip(table["key"].asstr()[()], table["value"].asstr()[()]))
         expected = {}
         for plane in planes:
-            original = read_plane(plane.folder)["settings"]
-            expected.update(_flatten_settings(_settings_prefix(plane.folder, base), original))
+            original = plane.meta["settings"] if is_mat else read_plane(plane.folder)["settings"]
+            expected.update(_flatten_settings(_plane_settings_prefix(plane, base), original))
         if set(stored) != set(expected):
             raise RoundTripError(f"Suite2p settings differ: {sorted(set(stored) ^ set(expected))}")
         for key, value in expected.items():

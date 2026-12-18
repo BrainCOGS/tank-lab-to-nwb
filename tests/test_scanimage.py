@@ -5,7 +5,7 @@ import pytest
 import tifffile
 
 from tank_lab_to_nwb.imaging.scanimage import ScanImageError, read_acquisition, read_frames
-from tests.synthetic_tiff import artist, frame_pixels, software, write_acquisition
+from tests.synthetic_tiff import artist, description, frame_pixels, software, write_acquisition
 
 
 def test_frames_are_numbered_across_files_in_order(tmp_path):
@@ -120,7 +120,7 @@ def test_two_epochs_are_an_error(tmp_path):
 @pytest.mark.parametrize(
     ("override", "message"),
     [
-        ({"SI.hChannels.channelSave": "[1;2]"}, "channel"),
+        ({"SI.hChannels.channelSave": "[2 1]"}, "channel"),
         ({"SI.hScan2D.logAverageFactor": "2"}, "logAverageFactor"),
         ({"SI.hStackManager.framesPerSlice": "2"}, "framesPerSlice"),
         ({"SI.hStackManager.numFramesPerVolumeWithFlyback": "3"}, "flyback"),
@@ -249,3 +249,21 @@ def test_a_header_without_what_completeness_needs_is_an_error(tmp_path, name):
     paths = write_acquisition(tmp_path, 3, software_text=software(**{name: None}))
     with pytest.raises(ScanImageError, match=name.removeprefix("SI.")):
         read_acquisition(paths)
+
+
+
+@pytest.mark.parametrize("other_frame, message", [(None, "incomplete channel pair"), (2, "channel 2 header differs")])
+def test_rejects_broken_channel_pairs(tmp_path, other_frame, message):
+    path = tmp_path / "mouse_00001_00001.tif"
+    with tifffile.TiffWriter(path, bigtiff=True) as writer:
+        writer.write(
+            frame_pixels(1),
+            description=description(1),
+            software=software(**{"SI.hChannels.channelSave": "[1 2]"}),
+            extratags=[(315, "s", 0, artist(), True)],
+            metadata=None,
+        )
+        if other_frame is not None:
+            writer.write(frame_pixels(other_frame), description=description(other_frame), metadata=None)
+    with pytest.raises(ScanImageError, match=message):
+        read_acquisition([path])

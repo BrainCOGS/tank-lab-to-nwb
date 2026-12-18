@@ -75,11 +75,30 @@ def description(frame_number, *, time=None, i2c_text="{}", epoch=EPOCH, aux="[]"
     )
 
 
-def write_acquisition(folder, n_frames, frames_per_file=4, *, packets=None, software_text=None, artist_text=None, rows=3, cols=4, stem="mouse_00001", skip_frames=(), raw_i2c=None, pixels=None, **description_options):
+def write_acquisition(
+    folder,
+    n_frames,
+    frames_per_file=4,
+    *,
+    packets=None,
+    software_text=None,
+    artist_text=None,
+    rows=3,
+    cols=4,
+    stem="mouse_00001",
+    skip_frames=(),
+    raw_i2c=None,
+    pixels=None,
+    gating_pixels=None,
+    **description_options,
+):
     """Write one acquisition split across files, and return the paths. `packets` maps a frame number to its packets.
-    `pixels(frame_number, rows, cols)` gives each page, frame_pixels by default."""
+    `pixels(frame_number, rows, cols)` gives each channel 1 page. Supply `gating_pixels` with the same signature to add
+    channel 2, interleaved with matching per-frame headers."""
     pixels = pixels or frame_pixels
     packets = packets or {}
+    default_software = software(**{"SI.hChannels.channelSave": "[1 2]"}) if gating_pixels else software()
+    software_text = software_text or default_software
     numbers = [n for n in range(1, n_frames + 1) if n not in skip_frames]
     paths = []
     for file_index, start in enumerate(range(0, len(numbers), frames_per_file), start=1):
@@ -87,13 +106,21 @@ def write_acquisition(folder, n_frames, frames_per_file=4, *, packets=None, soft
         with tifffile.TiffWriter(path, bigtiff=True) as writer:
             for position, number in enumerate(numbers[start : start + frames_per_file]):
                 options = dict(
-                    description=description(number, i2c_text=(raw_i2c or {}).get(number, i2c(*packets.get(number, ()))), **description_options),
-                    software=(software_text or software()) if position == 0 else None,
-                    extratags=[(315, "s", 0, artist_text or artist(pixels=(cols, rows)), True)] if position == 0 else [],
+                    description=description(
+                        number,
+                        i2c_text=(raw_i2c or {}).get(number, i2c(*packets.get(number, ()))),
+                        **description_options,
+                    ),
+                    software=software_text if position == 0 else None,
+                    extratags=[(315, "s", 0, artist_text or artist(pixels=(cols, rows)), True)]
+                    if position == 0
+                    else [],
                     contiguous=False,
                     metadata=None,
                 )
                 writer.write(pixels(number, rows, cols), **options)
+                if gating_pixels:
+                    writer.write(gating_pixels(number, rows, cols), **{**options, "software": None, "extratags": []})
         paths.append(path)
     return paths
 

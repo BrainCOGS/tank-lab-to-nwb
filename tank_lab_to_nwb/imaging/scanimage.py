@@ -116,12 +116,13 @@ class Layout:
     n_volumes: float  # the volumes requested, which a stopped acquisition falls short of
     rois: tuple = ()  # the Rois of the acquisition
     flyback_rows: dict = dataclass_field(default_factory=dict)  # plane -> (start, stop) rows between its ROIs
+    channels: tuple = (1,)
 
 
 @dataclass(frozen=True)
 class Acquisition:
     files: list
-    frames: dict  # column name -> array with one entry per page
+    frames: dict  # column name -> array with one entry per acquisition frame
     packets: dict  # column name -> array with one entry per I2C packet
     epoch: str
     layout: Layout
@@ -130,6 +131,7 @@ class Acquisition:
     source: str = STACK_SOURCE
     completeness: str = "complete"
     split_packet_changes: int = 0  # I2C packets the splitter changed, because they shared their frame's time
+    gating_offsets: np.ndarray | None = None  # channel 2 pixel offset per acquisition frame
 
     def plane_frames(self, plane):
         """The frame indices of one plane, in time order. A partial last volume gives planes of different lengths."""
@@ -174,10 +176,7 @@ def _rois(artist, where):
 
 
 def _common_settings(values, where):
-    """The settings every page layout shares, refusing anything but whole frames of one channel, one per plane."""
-    channels = _required(values, "hChannels.channelSave", where)
-    if channels != "1":
-        raise ScanImageError(f"{where}: channelSave is {channels}; only one saved channel, channel 1, is supported")
+    """The settings every page layout shares."""
     for name in ("hScan2D.logAverageFactor", "hStackManager.framesPerSlice"):
         if _number(values, name, where) != 1:
             raise ScanImageError(f"{where}: {name} is {_required(values, name, where)}; only 1 is supported")
@@ -251,8 +250,16 @@ def _stack_rois(raw_rois, zs, page_shape, degrees_to_um, where):
     return tuple(placed), flyback
 
 
+def _saved_channels(values, where):
+    value = _required(values, "hChannels.channelSave", where)
+    channels = tuple(value.strip("[]").replace(";", " ").split())
+    if channels not in (("1",), ("1", "2")):
+        raise ScanImageError(f"{where}: unsupported channelSave {value}; expected 1 or [1 2]")
+    return tuple(map(int, channels))
+
+
 def _layout(software, artist, where, page_shape=None):
-    """Read the layout of a stack's pages, refusing anything other than whole frames of one channel, one per plane."""
+    """Read the layout of a stack's pages, including the saved channel order."""
     values = _header_values(software)
     n_planes, zs = _common_settings(values, where)
     raw_rois = _rois(artist, where)
@@ -288,6 +295,7 @@ def _layout(software, artist, where, page_shape=None):
         version=_required(values, "VERSION_MAJOR", where),
         frames_per_file=_number(values, "hScan2D.logFramesPerFile", where),
         n_volumes=_number(values, "hStackManager.numVolumes", where),
+        channels=_saved_channels(values, where),
         rois=rois,
         flyback_rows=flyback,
     )
@@ -326,8 +334,8 @@ def _parse_packets(text, where):
 
 
 def _read_file(path, need_metadata=True):
-    """The header fields and packets of every page in one file."""
-    rows, packets = [], []
+    """The header fields and packets of every frame, and channel 2 page offsets when present."""
+    rows, packets, gating_offsets = [], [], []
     with tifffile.TiffFile(path) as tif:
         tif.pages.cache = False
         tif.pages.useframes = False
@@ -340,14 +348,28 @@ def _read_file(path, need_metadata=True):
             raise ScanImageError(f"{path.name}: no ScanImage metadata, so this isn't an original acquisition file")
         software = tags["Software"].value if "Software" in tags else ""
         artist = tags["Artist"].value if "Artist" in tags else ""
+        values = _header_values(software)
+        # Older split TIFFs may have a generic Software tag written by the TIFF library.
+        has_scanimage_channels = "SI.hChannels.channelSave" in values
+        channels = _saved_channels(values, path.name) if need_metadata or has_scanimage_channels else (1,)
+        if not need_metadata and len(channels) != 1:
+            raise ScanImageError(f"{path.name}: split TIFFs must have just channel 1")
+        if len(tif.pages) % len(channels):
+            raise ScanImageError(f"{path.name}: a frame has an incomplete channel pair")
         shape, dtype = first.shape, np.dtype(first.dtype).newbyteorder(tif.byteorder)
         for page_index, page in enumerate(tif.pages):
             where = f"{path.name} page {page_index}"
-            if page.compression != 1 or len(page.dataoffsets) != 1 or page.shape != shape:
+            if page.compression != 1 or len(page.dataoffsets) != 1 or page.shape != shape or page.dtype != first.dtype:
                 raise ScanImageError(f"{where}: expected one uncompressed strip of shape {shape}")
             if page.dataoffsets[0] + page.databytecounts[0] > file_size:
                 raise ScanImageError(f"{where}: the file is cut off inside this frame")
             fields = _parse_frame_header(page.description, where)
+            if page_index % len(channels):
+                if fields != frame_header:
+                    raise ScanImageError(f"{where}: channel 2 header differs from channel 1 for this frame")
+                gating_offsets.append(int(page.dataoffsets[0]))
+                continue
+            frame_header = fields
             for name in _AUX_FIELDS:
                 if fields[name] != "[]":
                     raise ScanImageError(f"{where}: {name} holds {fields[name]}, which isn't stored yet")
@@ -355,8 +377,8 @@ def _read_file(path, need_metadata=True):
             row.update({column: float(fields[name]) for name, column in _FLOAT_FIELDS.items()})
             row.update(page_index=page_index, data_offset=int(page.dataoffsets[0]), epoch=fields["epoch"])
             rows.append(row)
-            packets.extend((page_index, *packet) for packet in _parse_packets(fields["I2CData"], where))
-    return rows, packets, software, artist, shape, dtype
+            packets.extend((len(rows) - 1, *packet) for packet in _parse_packets(fields["I2CData"], where))
+    return rows, packets, software, artist, shape, dtype, gating_offsets
 
 
 def _sorted_files(paths):
@@ -444,9 +466,10 @@ def _read_stack(paths, allow_incomplete):
     paths = _sorted_files(paths)
     files, frame_rows, packet_rows, layout, shape, dtype, epoch = [], [], [], None, None, None, None
     previous = 0
+    gating_offsets = []
     for file_index, path in enumerate(paths):
         try:
-            rows, packets, software, artist, file_shape, file_dtype = _read_file(path)
+            rows, packets, software, artist, file_shape, file_dtype, offsets = _read_file(path)
         except tifffile.TiffFileError as error:
             raise ScanImageError(f"{path.name}: {error}") from error
         file_layout = _layout(software, artist, path.name, file_shape)
@@ -468,12 +491,21 @@ def _read_stack(paths, allow_incomplete):
         offset = len(frame_rows)
         packet_rows.extend((frame + offset, *rest) for frame, *rest in packets)
         frame_rows.extend(rows)
+        gating_offsets.extend(offsets)
         files.append(SourceFile(path=path, n_frames=len(rows), software=software, artist=artist))
     completeness = _completeness(len(frame_rows), files[-1].name, files[-1].n_frames < layout.frames_per_file, layout, allow_incomplete)
     frames = _frame_table(frame_rows)
     return Acquisition(
-        files=files, frames=frames, packets=_packet_table(packet_rows), epoch=epoch, layout=layout, dtype=np.dtype(dtype),
-        fields=_stack_fields(layout, frames), source=STACK_SOURCE, completeness=completeness,
+        files=files,
+        frames=frames,
+        packets=_packet_table(packet_rows),
+        epoch=epoch,
+        layout=layout,
+        dtype=np.dtype(dtype),
+        fields=_stack_fields(layout, frames),
+        source=STACK_SOURCE,
+        completeness=completeness,
+        gating_offsets=np.array(gating_offsets, dtype="int64") if gating_offsets else None,
     )
 
 
@@ -525,7 +557,7 @@ def _read_split_group(key, paths, files):
     software, artist = "", ""
     for path in paths:
         try:
-            rows, packets, file_software, file_artist, shape, dtype = _read_file(path, need_metadata=False)
+            rows, packets, file_software, file_artist, shape, dtype, _ = _read_file(path, need_metadata=False)
         except tifffile.TiffFileError as error:
             raise ScanImageError(f"{path.name}: {error}") from error
         if group.shape not in (None, shape) or group.dtype not in (None, dtype):
@@ -582,6 +614,8 @@ def _split_rois(groups, software, artist, where):
     if not software or not artist:
         return {key: Roi(key[1], f"ROI{key[1]:02d}", key[0] - 1, (0, group.shape[0])) for key, group in groups.items()}, None
     values = _header_values(software)
+    if _saved_channels(values, where) != (1,):
+        raise ScanImageError(f"{where}: split TIFFs must have just channel 1")
     _, zs = _common_settings(values, where)
     raw_rois = _rois(artist, where)
     degrees_to_um = _number(values, "objectiveResolution", where)
@@ -777,3 +811,20 @@ def read_flyback(acquisition, plane, positions):
     indices = acquisition.plane_frames(plane)[np.asarray(positions, dtype=int)]
     frames = acquisition.frames
     return _read_pages(acquisition, frames["file_index"][indices], frames["data_offset"][indices], acquisition.layout.frame_shape, keep=acquisition.layout.flyback_rows[plane])
+
+
+def read_gating_means(acquisition, indices):
+    """Channel 2 mean over each full page, in the supplied acquisition frame order."""
+    if acquisition.gating_offsets is None:
+        raise ValueError("this acquisition has no channel 2")
+    means = np.empty(len(indices), dtype="float64")
+    for start in range(0, len(indices), 64):
+        batch = indices[start : start + 64]
+        pages = _read_pages(
+            acquisition,
+            acquisition.frames["file_index"][batch],
+            acquisition.gating_offsets[batch],
+            acquisition.layout.frame_shape,
+        )
+        means[start : start + len(batch)] = pages.mean(axis=(1, 2), dtype="float64")
+    return means
