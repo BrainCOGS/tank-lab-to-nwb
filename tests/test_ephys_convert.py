@@ -105,6 +105,9 @@ def test_virmen_borrowed_vectors_only_when_asked(session):
     assert sync.vectors == "virmen_borrowed"
     for got, index in zip(sync.iteration_seconds, sync.pipeline.iteration_idx_vector_from_virmen):
         assert np.array_equal(got, np.asarray(index) / NIDQ_RATE)
+    # ViRMEn's times aren't measurements, even where one lands on an edge by chance: only the trial pulse is.
+    for edges in sync.edges:
+        assert edges[0] >= 0 and np.all(edges[1:] == -1)
 
 
 def test_whole_conversion_reads_back(session, monkeypatch):

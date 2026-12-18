@@ -337,6 +337,9 @@ def build_session_sync(
     else:
         raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's pulse matching fails on this session (regular {result.regular_sync_status}, fixed {result.fixed_sync_status}; trial {lines['trial']}, iteration {lines['iteration']}). Only the ViRMEn-borrowed vectors exist: each trial's start pulse plus ViRMEn's logged times, which the pipeline marks lower accuracy. Pass allow_virmen_borrowed=True (--allow-virmen-borrowed) to convert with them; the file then says so.")
     edges = iteration_edges(indices, trial_line, iteration_line, result.mode, sync_stream.rate)
+    if vectors == "virmen_borrowed":
+        # ViRMEn's logged times aren't measurements, even where one lands on an edge by chance: only the trial pulse is.
+        edges = [np.where(np.arange(e.size) == 0, e, -1) for e in edges]
     del trial_line, iteration_line
     seconds = iteration_times(indices, edges, sync_stream.rate, iteration_time)
     try:
