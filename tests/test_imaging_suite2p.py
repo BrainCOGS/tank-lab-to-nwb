@@ -738,12 +738,16 @@ def test_a_changed_value_in_combined_db_is_refused(run):
         verify_combined(run)
 
 
-def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch):
+@pytest.mark.parametrize("padded_paths", [False, True])
+def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch, padded_paths):
     from scipy.io import savemat
 
     from tank_lab_to_nwb.imaging.suite2p import convert_suite2p, resolve_suite2p_source
 
     mat = tmp_path / "suite2pout.mat"
+    # MATLAB char matrices pad shorter paths to the width of the longest row.
+    filelist = [f"D:/task/{path.name}" for path in tiffs]
+    filelist[-1] = f"D:/longer_folder/{tiffs[-1].name}"
     cells = {key: np.empty((2, 1), dtype=object) for key in ("F", "Fneu", "ops", "stat")}
     images = np.empty((3, 4, 2))
     for index, count in enumerate((401, 400)):
@@ -751,7 +755,11 @@ def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch):
         for key in ("F", "Fneu"):
             cells[key][index, 0] = np.load(folder / f"{key}.npy")
         ops = np.load(folder / "db.npy", allow_pickle=True).item()
-        ops["filelist"] = np.array(ops.pop("file_list"), dtype=object)
+        original_files = ops.pop("file_list")
+        ops["filelist"] = np.array(filelist) if padded_paths else np.array(original_files, dtype=object)
+        if padded_paths:
+            ops["tiff_list"] = np.array(filelist)
+            ops["first_tiffs"] = np.array([filelist[0].ljust(len(filelist[-1]))])
         ops.pop("iplane")
         ops["xoff"] = ops["yoff"] = np.zeros(count, dtype="int32")
         ops["h5py"] = np.empty((0, 0))
@@ -769,6 +777,13 @@ def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch):
     assert report["mapping"]["pixel_identity_verified"] is False
     assert report["roi_counts"] == {"Plane0": 1, "Plane1": 1}
     prepared = prepare_session(log, tiffs, file="session.mat")
+    if padded_paths:
+        from tank_lab_to_nwb.imaging.suite2p_mat import load_mark_export
+
+        plane = load_mark_export(mat, prepared.acquisition)[0]
+        assert plane["db"]["file_list"] == filelist
+        assert list(plane["settings"]["tiff_list"]) == filelist
+        assert list(plane["settings"]["first_tiffs"]) == filelist[:1]
     assert not validate(path=output)
     with h5py.File(output) as f:
         ophys = f["processing/ophys"]
