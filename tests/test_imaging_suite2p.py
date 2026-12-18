@@ -760,6 +760,8 @@ def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch, pad
         if padded_paths:
             ops["tiff_list"] = np.array(filelist)
             ops["first_tiffs"] = np.array([filelist[0].ljust(len(filelist[-1]))])
+        else:
+            ops["first_tiffs"] = np.array([[1, 0, 0]], dtype="uint8")
         ops.pop("iplane")
         ops["xoff"] = ops["yoff"] = np.zeros(count, dtype="int32")
         ops["h5py"] = np.empty((0, 0))
@@ -777,13 +779,15 @@ def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch, pad
     assert report["mapping"]["pixel_identity_verified"] is False
     assert report["roi_counts"] == {"Plane0": 1, "Plane1": 1}
     prepared = prepare_session(log, tiffs, file="session.mat")
-    if padded_paths:
-        from tank_lab_to_nwb.imaging.suite2p_mat import load_mark_export
+    from tank_lab_to_nwb.imaging.suite2p_mat import load_mark_export
 
-        plane = load_mark_export(mat, prepared.acquisition)[0]
+    plane = load_mark_export(mat, prepared.acquisition)[0]
+    if padded_paths:
         assert plane["db"]["file_list"] == filelist
         assert list(plane["settings"]["tiff_list"]) == filelist
         assert list(plane["settings"]["first_tiffs"]) == filelist[:1]
+    else:
+        np.testing.assert_array_equal(plane["settings"]["first_tiffs"], [1, 0, 0])
     assert not validate(path=output)
     with h5py.File(output) as f:
         ophys = f["processing/ophys"]

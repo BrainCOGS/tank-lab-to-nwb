@@ -53,10 +53,12 @@ def load_mark_export(path, acquisition):
     for number in range(nplanes):
         where = f"{path} plane {number}"
         ops = _mat_value(mat["ops"].flat[number])
-        # MATLAB char matrices pad shorter names with spaces.
+        # MATLAB char matrices pad shorter names with spaces. Some exports use numeric first_tiffs flags.
         for key in ("filelist", "tiff_list", "first_tiffs"):
-            if key in ops and np.size(ops[key]):
-                ops[key] = np.char.rstrip(np.atleast_1d(ops[key]), " ")
+            if key in ops:
+                values = np.atleast_1d(ops[key])
+                if values.dtype.kind == "U":
+                    ops[key] = np.char.rstrip(values, " ")
         if "frames_per_file" in ops:
             ops["frames_per_file"] = np.atleast_1d(ops["frames_per_file"])
         # Some Fall.mat exporters omit iplane. The MATLAB loader reads its cells in plane folder order.
