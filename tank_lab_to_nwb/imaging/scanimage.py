@@ -421,8 +421,9 @@ def _completeness(total, last_name, last_is_short, layout, allow_incomplete):
 def _stack_fields(layout, frames):
     several = len({roi.number for roi in layout.rois}) > 1
     fields = []
+    n_frames = frames["frame_number"].size
     for roi in layout.rois:
-        indices = np.arange(frames["frame_number"].size)[roi.plane :: layout.n_planes]
+        indices = np.arange(roi.plane, n_frames, layout.n_planes)
         offset = roi.rows[0] * layout.line_period
         fields.append(Field(
             label=f"Plane{roi.plane}Roi{roi.number}" if several else f"Plane{roi.plane}",

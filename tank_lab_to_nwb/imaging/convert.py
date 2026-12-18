@@ -178,10 +178,7 @@ def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignmen
     in_progress, record = in_progress_series(log, clock_offsets[clock.block_runs[-1]] if clock.block_runs else shift / 1e6)
     if record is not None:
         session = replace(session, settings=[*session.settings, *in_progress_settings(record)])
-    frame_times = np.empty(found.times.size)
-    for run in fits:
-        these = found.run == run
-        frame_times[these] = found.times[these] + clock_offsets[run]
+    frame_times = found.times + (frame_offset + shift / 1e6)
     return PreparedSession(
         session=session,
         acquisition=acquisition,
