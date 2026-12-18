@@ -116,8 +116,8 @@ From the raw sync file and the log alone, against each session's DB `BehaviorSyn
 |---|---|---|---|---|
 | S3, rec 353 | regular | 367,559 of 367,559 | 367,559 of 367,559 | yes |
 | S2, rec 241 | regular | 195,901 of 195,901 | 195,901 of 195,901 | yes |
-| S8a, rec 905 (OneBox) | fixed | 210,569 of 210,569 | 210,569 of 210,569 | yes |
-| S5, rec 888 (OneBox, two NP2013) | fixed | 200,738 of 200,738 | yes | yes |
+| S8a, rec 905 (OneBox) | fixed (now refused, below) | 210,569 of 210,569 | 210,569 of 210,569 | yes |
+| S5, rec 888 (OneBox, two NP2013) | fixed (now refused, below) | 200,738 of 200,738 | yes | yes |
 | S1, rec 132 (four probes) | regular | 380,306 of 380,306 | yes | yes |
 
 More are in `A/RESULTS.md`. Every behavior frame's timestamp in the written file is checked to equal its index over
@@ -135,6 +135,22 @@ rounded rate. `u19_alignment.ephys.pulses.curated_clusters_iteration_times` repr
 in-behavior spikes on both probes land in the same iteration as `np.digitize` on this file's iteration times; the rest
 fall in CCI's one-sample-early window. With `sample / imSampRate` instead, only 16.8 % (imec0) and 14.3 % (imec1)
 agree, because CCI's spike rate is the nominal 30000, up to 49 ms (imec0) and 87 ms (imec1) off by the file's end.
+
+## Sessions the old fix path synced
+
+U19's fix path filled iterations it found no pulse for with ViRMEn's logged times, and so did this converter
+(`vectors: fixed`). u19_alignment no longer lets it succeed: with the counts off, the pipeline reports
+`fixed_sync_status` -1 and this converter stops unless `allow_virmen_borrowed`. Re-run on 2026-12-18:
+
+| Session | Trials off | Iterations without a pulse | What the DB's fixed vectors did |
+|---|---|---|---|
+| S8a, rec 905 | 10 of 248, each 1 to 4 short | 19 of 210,569 | replaced 1,336 measured pulses in 23 trials with ViRMEn's times |
+| S5, rec 888 | 22 of 255, each 1 to 5 short | 40 of 200,738 (41, less a 0.16 ms glitch pulse counted as one) | replaced 4,176 measured pulses in 32 trials |
+
+The repair didn't fill the gaps: it swapped long runs of good pulses for ViRMEn's times, which sit up to hundreds of
+ms from their pulses at stalls. Both sessions convert with `--allow-virmen-borrowed` (each trial's pulse plus ViRMEn's
+times, marked lower accuracy). Two of 888's mismatches were first-iteration pulses 6.20 and 7.42 ms ahead of their
+trial pulse; those are now assigned correctly, but the missing pulses remain.
 
 ## Units only
 
