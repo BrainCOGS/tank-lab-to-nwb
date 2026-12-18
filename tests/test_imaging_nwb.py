@@ -3,6 +3,7 @@
 import json
 import sys
 import warnings
+from dataclasses import replace
 
 import h5py
 import numpy as np
@@ -551,6 +552,16 @@ def test_the_report_lists_the_sentinels_the_file_uses(written):
     assert set(sentinels) == {"behavior_block", "behavior_trial", "behavior_iteration", "excitation_lambda", "emission_lambda"}
     assert sentinels["behavior_trial"]["value"] == 0
     assert sentinels["excitation_lambda"]["value"] == "NaN"
+
+
+def test_readback_checks_frame_table_times_against_the_stored_fit(tmp_path, log, tiffs):
+    prepared = prepare_session(log, tiffs, file="session.mat")
+    prepared = replace(prepared, frame_times=prepared.frame_times + 0.001)
+    path = tmp_path / "inconsistent_times.nwb"
+    with NWBHDF5IO(str(path), "w") as io:
+        io.write(build_imaging_nwbfile(prepared, max_frames_per_plane=2))
+    with pytest.raises(RoundTripError, match="frame session times from the stored fit"):
+        verify_imaging(prepared, path, tiffs, max_frames_per_plane=2)
 
 
 def test_more_alignment_rows_can_be_added_and_are_verified(tmp_path, log, tiffs):

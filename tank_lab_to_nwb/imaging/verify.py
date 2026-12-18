@@ -137,7 +137,7 @@ def stored_lines(scanimage):
 
 
 def check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows=()):
-    """Every ScanImage table in processing/ophys against the TIFF headers and the alignment, shared by every view of a session."""
+    """Check every ScanImage table against its sources and return the per-frame fit stored in the NWB."""
     columns, packets = headers["columns"], headers["packets"]
     numbers = columns["frame_number"]
     frames = scanimage["scanimage_frames"]
@@ -165,8 +165,15 @@ def check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows=()
     rows = [*alignment_rows(prepared), *extra_alignment_rows]
     for position, name in enumerate(("key", "value", "meaning")):
         _equal(alignment[name].asstr()[()], np.array([row[position] for row in rows], dtype=object), f"alignment.{name}")
+    slope, intercept, offset = stored_lines(scanimage)
+    _equal(
+        frames["session_time"][()],
+        (columns["timestamp"] - intercept) / slope + offset,
+        "frame session times from the stored fit",
+    )
     if headers["epochs"] != {_alignment_values(alignment)["scanimage.epoch"]}:
         raise RoundTripError(f"scanimage.epoch: the TIFFs say {sorted(headers['epochs'])}")
+    return slope, intercept, offset
 
 
 def _check_pixels(file, acquisition, headers, limit):
@@ -261,10 +268,7 @@ def verify_imaging(prepared, nwbfile_path, tiff_paths, max_frames_per_plane=None
     acquisition = prepared.acquisition
     with h5py.File(nwbfile_path, "r", rdcc_nbytes=_CACHE_BYTES) as file:
         scanimage = file["processing/ophys"]
-        check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows)
-
-        # The timestamps again, from the line as the file itself records it.
-        slope, intercept, offset = stored_lines(scanimage)
+        slope, intercept, offset = check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows)
         for field in acquisition.fields:
             stored = file[f"acquisition/TwoPhotonSeries{field.label}/timestamps"][()]
             at = field.frame_indices

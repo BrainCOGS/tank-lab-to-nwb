@@ -850,7 +850,6 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
     from ..virmen.verify import verify_round_trip, _check_series
     from .verify import (
         RoundTripError,
-        stored_lines,
         _expected_field_times,
         _read_headers,
         check_gating_trace,
@@ -866,7 +865,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
 
     verify_round_trip(prepared.session, output)
     headers = _read_headers(tiffs)
-    numbers, times = headers["columns"]["frame_number"], headers["columns"]["timestamp"]
+    numbers = headers["columns"]["frame_number"]
     root = resolve_suite2p_source(root, tiffs)
     base = source_base(root)
     is_mat = _mat_source(root) is not None
@@ -874,11 +873,8 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
     planes = [data["source"] for data in mat_planes] if is_mat else match_planes(root, prepared.acquisition)
     with h5py.File(output) as f:
         scan = f["processing/ophys"]
-        check_scanimage_tables(scan, prepared, headers, _companion_rows(companion))
+        slope, intercept, offset = check_scanimage_tables(scan, prepared, headers, _companion_rows(companion))
         check_gating_trace(f, prepared, headers)
-        slope, intercept, offset = stored_lines(scan)
-        session_times = (times - intercept) / slope + offset
-        equal(scan["scanimage_frames/session_time"][()], session_times, "session times")
         if mapping is not None and json.loads(f["scratch/suite2p_frame_mapping"].asstr()[()]) != mapping:
             raise RoundTripError("the stored frame mapping evidence differs from what was measured")
         for series in prepared.in_progress:
