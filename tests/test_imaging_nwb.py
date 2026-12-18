@@ -646,6 +646,24 @@ def test_a_precomputed_alignment_for_other_tiffs_is_refused(tmp_path, log, tiffs
         prepare_session(log, tiffs, file="session.mat", alignment=alignment.align(read_acquisition(other), log))
 
 
+def test_a_precomputed_alignment_rejects_changed_packet_times(log, tiffs, monkeypatch):
+    computed = alignment.align(read_acquisition(tiffs), log)
+    other = read_acquisition(tiffs)
+    other.packets["timestamp"] += 0.0005
+    from tank_lab_to_nwb.imaging import convert as imaging_convert
+
+    monkeypatch.setattr(imaging_convert, "read_acquisition", lambda *args, **kwargs: other)
+    with pytest.raises(alignment.AlignmentError, match="different TIFF timing or log"):
+        prepare_session(log, tiffs, file="session.mat", alignment=computed)
+
+
+def test_a_precomputed_alignment_rejects_changed_log_times(log, tiffs):
+    computed = alignment.align(read_acquisition(tiffs), log)
+    log["block"][0]["trial"][0]["time"] += np.float32(0.0005)
+    with pytest.raises(alignment.AlignmentError, match="different TIFF timing or log"):
+        prepare_session(log, tiffs, file="session.mat", alignment=computed)
+
+
 def _restarted_log():
     """Two blocks, ViRMEn restarted between them: block 2's elapsed clock starts again near zero, 4.5 s later on the session clock."""
     blocks = []

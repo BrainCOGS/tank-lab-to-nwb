@@ -21,9 +21,11 @@ from .alignment import (
     AlignmentError,
     ImagingAlignment,
     align,
+    alignment_input_digest,
     alignment_rows,
     in_progress_series,
     in_progress_settings,
+    iteration_clock,
     session_start_shift,
     shifted_session,
 )
@@ -115,11 +117,15 @@ def _run_offsets(session, clock):
     return {run: values[0] for run, values in found.items()}
 
 
-def _check_alignment(alignment, acquisition):
+def _check_alignment(alignment, acquisition, log):
     n_frames, n_packets = acquisition.frames["timestamp"].size, acquisition.packets["timestamp"].size
     sizes = (alignment.frame_times.times.size, alignment.packet_elapsed.size, *(np.size(alignment.labels[k]) for k in ("block", "trial", "iteration")))
     if sizes != (n_frames, n_packets, n_frames, n_frames, n_frames):
         raise AlignmentError(f"the alignment given covers {sizes[0]} frames and {sizes[1]} packets, but the TIFFs hold {n_frames} and {n_packets}")
+    if not alignment.source_digest:
+        raise AlignmentError("compute the reusable alignment with imaging.alignment.align")
+    if alignment.source_digest != alignment_input_digest(acquisition, iteration_clock(log)):
+        raise AlignmentError("the precomputed alignment is for different TIFF timing or log")
     if np.any(alignment.frame_times.run == 0):
         raise AlignmentError("the alignment given leaves frames without a clock fit")
 
@@ -127,8 +133,8 @@ def _check_alignment(alignment, acquisition):
 def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignment=None):
     """Read and align without writing. `log` is a path or an already decoded log.
 
-    `alignment` (an ImagingAlignment) is u19_alignment's result for these TIFFs, computed beforehand, for example by a
-    caller that already aligned them; by default it's computed here with alignment.align, which is strict.
+    Pass a result from `imaging.alignment.align` to reuse it with the same TIFF timing and behavior log.
+    By default the strict alignment is computed here.
     """
     if isinstance(log, (str, Path)):
         file = file or log
@@ -147,7 +153,7 @@ def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignmen
     if alignment is None:
         alignment = align(acquisition, log)
     else:
-        _check_alignment(alignment, acquisition)
+        _check_alignment(alignment, acquisition, log)
     found, clock = alignment.frame_times, alignment.clock
     acquisitions = {key[0] for key in found.fits}
     if len(acquisitions) != 1:

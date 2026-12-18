@@ -5,6 +5,7 @@ packages/u19-alignment), the same code the U19 pipeline uses. What stays here is
 trial in progress as series, and the rows that tell a reader how the alignment was made.
 """
 
+import hashlib
 import json
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -73,12 +74,39 @@ class ImagingAlignment:
 
     `packet_elapsed` is per packet of the acquisition (its iteration's time on its run's elapsed clock), `frame_times`
     the fits and per-frame times on each run's elapsed clock, and `labels` the output of u19_alignment's frame_labels.
+    Use `align` to bind the result to its TIFF timing and log.
     """
 
     clock: IterationClock
     packet_elapsed: np.ndarray
     frame_times: FrameTimes
     labels: dict
+    source_digest: str = ""
+
+
+def alignment_input_digest(acquisition, clock):
+    """Record the frame times, I2C packets and iteration clock the fits and labels depend on."""
+    digest = hashlib.sha256()
+
+    def add(values, dtype):
+        data = np.asarray(values, dtype=dtype).tobytes()
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data)
+
+    add(acquisition.frames["timestamp"], "<f8")
+    add(acquisition.frames["acquisition_number"], "<i8")
+    add(acquisition.packets["timestamp"], "<f8")
+    for key in ("frame_index", "block", "trial", "iteration"):
+        add(acquisition.packets[key], "<i8")
+    add(clock.trials_per_block, "<i8")
+    add(clock.block_runs, "<i8")
+    add(clock.in_progress or (), "<i8")
+    for key in sorted(clock):
+        start, times = clock[key]
+        add(key, "<i8")
+        add(start, "<f8")
+        add(times, "<f8")
+    return digest.hexdigest()
 
 
 def align(acquisition, log):
@@ -88,7 +116,7 @@ def align(acquisition, log):
     elapsed = match_packets(packets, clock)
     found = fit_frame_times(acquisition.frames["timestamp"], acquisition.frames["acquisition_number"], packets, clock)
     labels = frame_labels(acquisition, clock.trials_per_block, clock)
-    return ImagingAlignment(clock=clock, packet_elapsed=elapsed, frame_times=found, labels=labels)
+    return ImagingAlignment(clock, elapsed, found, labels, alignment_input_digest(acquisition, clock))
 
 
 def gate_residuals_ms(fit, times, elapsed, iterations):

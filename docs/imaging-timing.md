@@ -5,7 +5,8 @@
 > pipeline, and its one description is
 > [packages/u19-alignment/docs/alignment.md](https://github.com/BrainCOGS/U19-pipeline-python/blob/master/packages/u19-alignment/docs/alignment.md).
 > This page says what the converter does with it and what lands in the NWB file. `prepare_session(..., alignment=...)` takes an
-> alignment computed beforehand (`tank_lab_to_nwb.imaging.alignment.align` or the same calls to `u19_alignment`).
+> result from `tank_lab_to_nwb.imaging.alignment.align`. The converter checks that the TIFF timing and behavior log
+> match the inputs to that result.
 
 Each ScanImage frame has its own timestamp, on ScanImage's clock. ViRMEn's log has its own elapsed clock (see
 [virmen-timing.md](virmen-timing.md)). The two computers share no clock signal, but ViRMEn tells ScanImage what it's doing.
