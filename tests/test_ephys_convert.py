@@ -66,10 +66,14 @@ def session(tmp_path, monkeypatch):
 
 
 def test_iterations_take_their_pulses_and_spikes_their_samples(session):
-    sync = build_session_sync(session["raw"], session["log"], file="log.mat", probe_clock="meta_rates")
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", probe_clock="meta_rates", iteration_time="pipeline_index")
     assert (sync.pipeline.regular_sync_status, sync.pipeline.mode, sync.vectors) == (1, "counter_bit0", "regular")
     for got, index in zip(sync.iteration_seconds, sync.iteration_idx_vector):
         assert np.array_equal(got, np.asarray(index) / NIDQ_RATE)
+    # The default times each iteration by the edge its index was found from.
+    default = build_session_sync(session["raw"], session["log"], file="log.mat", probe_clock="meta_rates")
+    for got, edges in zip(default.iteration_seconds, default.edges):
+        assert np.all(edges >= 0) and np.array_equal(got, (edges - 0.5) / NIDQ_RATE)
     frames = next(s.timestamps for s in sync.session.series if s.clock == "all")
     assert np.array_equal(frames, np.concatenate(sync.iteration_seconds))
     samples = np.array([0, 12345, session["n_ap"] - 1])
@@ -97,10 +101,13 @@ def test_virmen_borrowed_vectors_only_when_asked(session):
     word.view(np.int16).tofile(next(session["raw"].glob("*.nidq.bin")))
     with pytest.raises(SessionSyncError, match="allow_virmen_borrowed"):
         build_session_sync(session["raw"], session["log"], file="log.mat")
-    sync = build_session_sync(session["raw"], session["log"], file="log.mat", allow_virmen_borrowed=True)
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", allow_virmen_borrowed=True, iteration_time="pipeline_index")
     assert sync.vectors == "virmen_borrowed"
     for got, index in zip(sync.iteration_seconds, sync.pipeline.iteration_idx_vector_from_virmen):
         assert np.array_equal(got, np.asarray(index) / NIDQ_RATE)
+    # ViRMEn's times aren't measurements, even where one lands on an edge by chance: only the trial pulse is.
+    for edges in sync.edges:
+        assert edges[0] >= 0 and np.all(edges[1:] == -1)
 
 
 def test_whole_conversion_reads_back(session, monkeypatch):
@@ -122,7 +129,7 @@ def test_whole_conversion_reads_back(session, monkeypatch):
         assert len(nwbfile.electrodes) == 384
         alignment = nwbfile.processing["ecephys"]["ephys_sync_alignment"].to_dataframe().set_index("key")["value"]
         assert alignment["pipeline.index_lag_seconds"] == repr(6 / NIDQ_RATE)
-        assert (alignment["probe_clock"], alignment["iteration_time"], alignment["vectors"]) == ("sync_edges", "pipeline_index", "regular")
+        assert (alignment["probe_clock"], alignment["iteration_time"], alignment["vectors"]) == ("sync_edges", "edge", "regular")
         assert nwbfile.session_start_time.isoformat().startswith("2024-07-27T13:59:44")
         sorting = nwbfile.processing["ecephys"]["sorting_imec0"].to_dataframe().set_index("key")["value"]
         assert sorting["sorter"] == "Kilosort 4" and sorting["sorter_version"] == "4.0.37"
@@ -183,3 +190,44 @@ def test_a_log_with_more_trials_than_pulses_is_named(session):
     log = _log(session["schedule"] + iteration_schedule(n_trials=2, seed=9))
     with pytest.raises(SessionSyncError, match="5 trial pulses and the log 7 saved trials"):
         build_session_sync(session["raw"], log, file="log.mat")
+
+
+def test_two_probes_use_their_own_sync_maps(session, monkeypatch):
+    import tank_lab_to_nwb.ephys.convert_session as cs
+
+    rate = IMEC_RATE + 15
+    offset = 0.14
+    n_samples = int(session["n_ap"] * rate / IMEC_RATE)
+    seconds = offset + np.arange(n_samples) / rate
+    sy = (((seconds - 0.3) % 1.0) < 0.5).astype(np.int16) << 6
+    imec_files(session["raw"], 1, n_samples=n_samples, sync=sy, first_sample=int(offset * rate), rate=rate)
+    sorter, trains, ids = phy_folder(session["tmp"] / "imec1" / "kilosort4_jf_rerun", n_samples=n_samples - 10)
+    np.save(sorter / "channel_positions.npy", np.load(session["sorter"] / "channel_positions.npy"))
+    bombcell = session["tmp"] / "selected_metrics"
+    bombcell.mkdir()
+    (bombcell / "cluster_bc_unitType.tsv").write_text(f"cluster_id\tbc_unitType\n{ids[0]}\tNON-SOMA\n")
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", probes=["imec0", "imec1"])
+    monkeypatch.setattr(cs, "build_session_sync", lambda *args, **kwargs: sync)
+    path = convert(
+        session["tmp"] / "log.mat",
+        session["raw"],
+        session["tmp"] / "out",
+        {"imec0": session["sorter"], "imec1": sorter.parent},
+        bombcell_folders={"imec1": bombcell},
+    )
+    with NWBHDF5IO(str(path), "r", load_namespaces=True) as io:
+        units = io.read().units.to_dataframe()
+        assert units.index.is_unique
+        for probe, expected_trains in (("imec0", session["trains"]), ("imec1", trains)):
+            rows = units[units["probe"] == probe]
+            assert list(rows["cluster_id"]) == list(expected_trains)
+            for row in rows.itertuples():
+                assert row.electrode_group.name == f"Neuropixels{probe.capitalize()}"
+                np.testing.assert_array_equal(
+                    row.spike_times, sync.clock.probe_samples_to_session(probe, expected_trains[row.cluster_id])
+                )
+        np.testing.assert_allclose(
+            units[units["probe"] == "imec1"].iloc[0].spike_times, trains[ids[0]] / rate + offset, atol=0.0004
+        )
+        assert set(units[units["probe"] == "imec0"]["bombcell_label"]) == {""}
+        assert units[units["probe"] == "imec1"].iloc[0]["bombcell_label"] == "NON-SOMA"

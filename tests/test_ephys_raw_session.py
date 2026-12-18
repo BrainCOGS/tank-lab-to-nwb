@@ -11,7 +11,7 @@ from pynwb import NWBHDF5IO, NWBFile
 
 from synthetic_spikeglx import write_s3_like
 from tank_lab_to_nwb.ephys.clip import clip_recording
-from tank_lab_to_nwb.ephys.clock import EphysClock
+from u19_alignment.ephys.clock import EphysClock
 from tank_lab_to_nwb.ephys.raw import RawEphysError, add_raw_ephys, ap_samples_of_lf, probe_clock, sync_stream_clock
 from tank_lab_to_nwb.ephys.spikeglx_layout import find_recording
 

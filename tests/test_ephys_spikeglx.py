@@ -3,9 +3,8 @@
 import numpy as np
 import pytest
 
-from tank_lab_to_nwb.ephys import pipeline_sync as ps
 from tank_lab_to_nwb.ephys import spikeglx as sg
-from tank_lab_to_nwb.ephys.session import read_sync_word
+from tank_lab_to_nwb.ephys.session import read_behavior_lines, read_sync_word
 from tests.synthetic_ephys import NIDQ_RATE, iteration_schedule, nidq_meta, sync_word, write_spikeglx
 
 
@@ -40,23 +39,18 @@ def test_sync_edges_are_the_wave(nidq_file):
     assert set(sg.sync_edges(stream, windows)) <= set(edges)
 
 
-def test_pipeline_lines_take_the_pipelines_sample_count(nidq_file):
+def test_nidq_lines_are_bits_1_and_2_of_the_pipelines_sample_count(nidq_file, tmp_path, monkeypatch):
     path, word, _, _ = nidq_file
+    monkeypatch.setenv("TANK_EPHYS_LINK_ROOT", str(tmp_path / "links"))
     stream = sg.open_stream(path)
-    trial, iteration = ps.pipeline_lines(word, "nidq", stream.rate, stream.meta["fileTimeSecs"])
+    trial, iteration, read_word, how = read_behavior_lines(stream)
     assert trial.size == int(stream.rate * float(stream.meta["fileTimeSecs"]))
     assert np.array_equal(trial, ((word[: trial.size] >> 1) & 1))
     assert np.array_equal(iteration, ((word[: trial.size] >> 2) & 1))
-
-
-def test_onebox_lines_pick_the_busier_one_as_iteration():
-    trial = np.zeros(100, dtype=np.uint16)
-    trial[10:15] = 1
-    iteration = (np.arange(100) // 3 % 2).astype(np.uint16)
-    for trial_line, iteration_line in ((0, 1), (1, 0)):
-        word = (trial << trial_line) | (iteration << iteration_line)
-        got_trial, got_iteration = ps.pipeline_lines(word, "obx", 1.0, 100)
-        assert np.array_equal(got_trial, trial) and np.array_equal(got_iteration, iteration)
+    assert np.array_equal(read_word.view(np.uint16), word)
+    assert (how["source"], how["trial"], how["iteration"]) == ("digital", "XD0 bit 1", "XD0 bit 2")
+    with pytest.raises(sg.SpikeGLXError, match="OneBox files only"):
+        read_behavior_lines(stream, dict(source="analog"))
 
 
 def test_meta_and_file_size_must_agree(nidq_file):

@@ -72,19 +72,20 @@ def open_stream(bin_path):
     return Stream(bin_path, meta, kind, float(meta[rate_key]), n_channels, size // (2 * n_channels), int(meta.get("firstSample", 0)))
 
 
-def _counts(meta, key):
+def counts(meta, key):
+    """The comma-separated channel counts of a meta key such as snsXaDwSy, as ints."""
     return [int(value) for value in meta[key].split(",")]
 
 
 def digital_channel(stream, word=0):
     """Index of the saved channel holding digital word `word` of a NIDQ or OneBox file."""
     if stream.kind == "nidq":
-        mn, ma, xa, dw = _counts(stream.meta, "snsMnMaXaDw")
+        mn, ma, xa, dw = counts(stream.meta, "snsMnMaXaDw")
         if word >= dw:
             raise SpikeGLXError(f"{stream.bin_path}: no digital word {word}; the file saves {dw}")
         return mn + ma + xa + word
     if stream.kind == "obx":
-        xa, dw, _ = _counts(stream.meta, "snsXaDwSy")
+        xa, dw, _ = counts(stream.meta, "snsXaDwSy")
         if word >= dw:
             raise SpikeGLXError(f"{stream.bin_path}: no digital word {word}; the file saves {dw}")
         return xa + word
@@ -94,12 +95,12 @@ def digital_channel(stream, word=0):
 def sync_channel(stream):
     """Index of the saved SY channel of an imec or OneBox file."""
     if stream.kind == "imec":
-        ap, lf, sy = _counts(stream.meta, "snsApLfSy")
+        ap, lf, sy = counts(stream.meta, "snsApLfSy")
         if not sy:
             raise SpikeGLXError(f"{stream.bin_path}: the SY channel wasn't saved, so this probe can't be put on the sync clock")
         return ap + lf
     if stream.kind == "obx":
-        xa, dw, sy = _counts(stream.meta, "snsXaDwSy")
+        xa, dw, sy = counts(stream.meta, "snsXaDwSy")
         if not sy:
             raise SpikeGLXError(f"{stream.bin_path}: the SY channel wasn't saved")
         return xa + dw
