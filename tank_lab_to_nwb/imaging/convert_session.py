@@ -13,7 +13,7 @@ import argparse
 import shutil
 from pathlib import Path
 
-from .convert import convert_session
+from .convert import NoBehaviorPacketsError, convert_session
 from .scanimage import find_tiffs
 
 
@@ -40,9 +40,17 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("tiffs", type=Path, nargs="+")
     parser.add_argument("--stub", type=int, help="Keep only this many frames per plane.")
-    parser.add_argument("--allow-incomplete", action="store_true", help="Convert TIFFs that can't be shown to be the whole acquisition, and record that in the file.")
+    parser.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="Convert TIFFs that can't be shown to be the whole acquisition, and record that in the file.",
+    )
     arguments = parser.parse_args()
-    print(convert(arguments.log, arguments.output, arguments.tiffs, stub=arguments.stub, allow_incomplete=arguments.allow_incomplete))
+    try:
+        path = convert(arguments.log, arguments.output, arguments.tiffs, stub=arguments.stub, allow_incomplete=arguments.allow_incomplete)
+    except NoBehaviorPacketsError as error:
+        parser.exit(2, f"{error}\n")
+    print(path)
 
 
 if __name__ == "__main__":

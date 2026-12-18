@@ -1,6 +1,7 @@
 """The raw imaging NWB file: what's on disk equals the TIFFs and the log, read back independently."""
 
 import json
+import sys
 import warnings
 
 import h5py
@@ -562,3 +563,43 @@ def test_more_alignment_rows_can_be_added_and_are_verified(tmp_path, log, tiffs)
     verify_imaging(prepared, path, tiffs, max_frames_per_plane=2, extra_alignment_rows=extra)
     with pytest.raises(RoundTripError):
         verify_imaging(prepared, path, tiffs, max_frames_per_plane=2)
+
+
+def test_interleaved_channels_keep_one_frame_clock(tmp_path, log):
+    def gating(number, rows, cols):
+        return -frame_pixels(number, rows, cols)
+
+    # An odd file boundary and partial final volume test that depth continues across TIFFs.
+    paths = write_acquisition(
+        tmp_path, 801, frames_per_file=301, packets=_frame_packets(log, 801), gating_pixels=gating
+    )
+    output = tmp_path / "interleaved.nwb"
+    prepared = convert_session(log, paths, output, file="session.mat")
+    assert not validate(path=output)
+    with h5py.File(output) as f:
+        assert set(f["acquisition"]) == {"TwoPhotonSeriesPlane0", "TwoPhotonSeriesPlane1", "PhotostimGating"}
+        ophys = f["processing/ophys"]
+        np.testing.assert_array_equal(ophys["scanimage_files/n_frames"][()], [301, 301, 199])
+        np.testing.assert_array_equal(ophys["scanimage_frames/page_index"][300:303], [600, 0, 2])
+        np.testing.assert_array_equal(ophys["scanimage_frames/plane"][300:303], [0, 1, 0])
+        np.testing.assert_array_equal(f["acquisition/TwoPhotonSeriesPlane1/data"][150], frame_pixels(302).T)
+        np.testing.assert_array_equal(
+            f["acquisition/PhotostimGating/data"][()], [-frame_pixels(n).mean() for n in range(1, 802)]
+        )
+        np.testing.assert_array_equal(f["acquisition/PhotostimGating/timestamps"][()], prepared.frame_times)
+        assert len(ophys["scanimage_i2c_packets/id"]) == sum(map(len, _frame_packets(log, 801).values()))
+
+
+def test_no_task_recording_has_actionable_exclusion(tmp_path, log, monkeypatch, capsys):
+    paths = write_acquisition(tmp_path, 4, gating_pixels=frame_pixels)
+    with pytest.raises(alignment.AlignmentError, match="no I2C packets.*Exclude dark/no-task"):
+        prepare_session(log, paths)
+    from tank_lab_to_nwb.imaging import convert as imaging_convert
+
+    monkeypatch.setattr(imaging_convert, "load_log", lambda _: log)
+    monkeypatch.setattr(sys, "argv", ["convert_session", "session.mat", str(tmp_path / "output"), str(paths[0])])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    assert "Exclude dark/no-task" in capsys.readouterr().err
+    assert not list((tmp_path / "output").glob("*.nwb"))

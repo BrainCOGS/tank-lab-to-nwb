@@ -5,10 +5,10 @@ with NumPy; Suite2p and torch are not converter dependencies. Object NPY files c
 trusted run. Nothing uploads.
 
 ```
-python -m tank_lab_to_nwb.imaging.convert_suite2p LOG.mat SUITE2P_DIR OUTPUT_DIR TIFF [TIFF ...] [--extra-suite2p DIR ...] [--raw-nwb RAW.nwb] [--allow-incomplete]
+python -m tank_lab_to_nwb.imaging.convert_suite2p LOG.mat SUITE2P_SOURCE OUTPUT_DIR TIFF [TIFF ...] [--extra-suite2p DIR ...] [--raw-nwb RAW.nwb] [--allow-incomplete]
 ```
 
-`SUITE2P_DIR` is the folder holding `plane0`, `plane1`... A multi-ROI session processed the lab's way has one such folder per
+`SUITE2P_SOURCE` is the folder holding `plane0`, `plane1`... A multi-ROI session processed the lab's way has one such folder per
 split ROI folder; give the others with `--extra-suite2p` (see [Multi-ROI sessions](#multi-roi-sessions)). A TIFF argument can be a
 folder, read as `convert_session` reads it.
 
@@ -17,15 +17,29 @@ The output is `OUTPUT_DIR/staging/suite2p.nwb`, with a report beside it. Organiz
 dandiset with the raw file, named with `description="rawtiff"`: the two get the same subject and session and differ by `desc-`.
 
 The two files are tied together by what was recorded, not by a derived ID. Both carry the same `subject_id`, `session_id` and
-`session_start_time`, and the same ScanImage record in `processing/ophys`: `scanimage.epoch`, the TIFF names and page counts, and
+`session_start_time`, and the same ScanImage record in `processing/ophys`: `scanimage.epoch`, the TIFF names and frame counts, and
 every frame's number and time. With `--raw-nwb`, this converter checks all of those against the raw file, plus every frame's
 session time and each field's frame times, refusing the file if any differs, and records its NWB identifier and SHA256 in its `companion.rawtiff.*` rows.
 The raw file can't name this one, because it's written first.
 
+## Mark Ioffe's MATLAB Suite2p export
+
+For a session without per-plane NPY output, pass the experiment's `*_suite2pout.mat` as `SUITE2P_SOURCE`. A complete
+`suite2pout/suite2p` or `suite2p` folder beside the source TIFFs takes precedence. The MATLAB export supplies `F`,
+`Fneu`, masks and the shifted full-frame mean and reference images from `load_suite2p_output.m`. That loader shifts
+planes relative to plane 0 and removes ROIs at the edges. Unshifted crop and detection images remain in the byte-exact
+MATLAB archive. The export does not supply deconvolved traces, cell classifications, or registered pixels. Its file names,
+order, per-file frame counts and plane geometry must match the TIFFs. The registered movie is unavailable for pixel-level
+verification of the mapping.
+
+Two-channel stimulation acquisitions also carry the per-frame `PhotostimGating` series. Choose TIFFs from a single
+in-task acquisition. If Suite2p traces span in-task and dark TIFFs together, they need a matching split of the processed
+arrays before conversion. The converter checks this by requiring the recorded file order and per-file counts to match.
+
 ## Alignment and what it means
 
 `prepare_session` supplies the normalized behavior, frame times, session-start shift, in-progress trial, frame labels,
-I2C packets and fit provenance. The raw converter and its tests are unchanged. The processed and raw NWB files describe
+I2C packets and fit provenance. The processed and raw NWB files describe
 the same acquisition and behavior on the same clock; the processed file does not duplicate raw pixels.
 
 Every response series uses its field's times, `prepared.field_times(field)`: the frame times of its plane, plus, for a ROI

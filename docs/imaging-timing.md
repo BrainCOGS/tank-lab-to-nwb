@@ -76,7 +76,7 @@ start and stop times.
 
 ## What the converter refuses for now
 
-More than one saved channel, averaged frames, saved or discarded flyback frames, missing frames or files, and several acquisitions
+Unsupported saved channel layouts, averaged frames, saved or discarded flyback frames, missing frames or files, and several acquisitions
 in one file. Each stops with an error, because guessing would misplace frames.
 
 Nothing in the TIFFs marks the end of an acquisition: `endOfAcquisition` reads 0 on every frame, including the last. So
@@ -84,11 +84,24 @@ Nothing in the TIFFs marks the end of an acquisition: `endOfAcquisition` reads 0
 recording stopped early but would also fit one cut off on a page boundary. More frames than `numVolumes` asked for stops the conversion.
 
 Files missing from the end of an acquisition can't be seen from their numbering, so two more checks catch them. Any file of the
-acquisition beside the given ones but not listed stops the conversion. So does a last file holding a full `logFramesPerFile` pages
+acquisition beside the given ones but not listed stops the conversion. So does a last file holding a full `logFramesPerFile` frames
 when fewer than `numVolumes` volumes are present, because later files may exist. ScanImage's `endOfAcquisition` reads 0 on the last
 frame of the data seen so far, so it can't settle this. An acquisition that really does end exactly on a file boundary without
 reaching `numVolumes` is refused too, and would need a person to check it. When the TIFFs really are only part of an acquisition,
 `--allow-incomplete` converts what's there and records `acquisition.completeness` as not confirmed.
+
+## Mark Ioffe's stimulation recordings
+
+The converter interprets ScanImage `channelSave = [1 2]` as Mark's green imaging and photostim gate. Each frame has two
+consecutive pages with matching headers. The first page supplies the channel 1 pixels, frame time and I2C packets. The
+second page supplies one sample in `acquisition/PhotostimGating`, the mean of every pixel on that page. Sample times
+follow the acquisition frame order on the NWB session clock. Mark's MATLAB preprocessing uses means below `-100` to
+identify gated frames. With `--stub`, the gating trace covers the same frame prefix as the images.
+
+Pass only the files for one in-task acquisition. Dark acquisitions have no I2C packets and are explicitly excluded
+from the behavior-aligned conversion. They cannot be placed on the ViRMEn clock from these files. For a prefix check,
+put symlinks to the first consecutive TIFFs in a separate directory and pass `--allow-incomplete`. The NWB records
+that completeness is unconfirmed.
 
 ## Multi-ROI imaging
 
@@ -131,6 +144,6 @@ off stops with an error. Suite2p output from a multi-ROI session is converted pe
 A session's raw and processed files are separate NWB files in one dandiset, told apart by name:
 `sub-<subject>_ses-<session>_desc-rawtiff_behavior+ophys.nwb` and `..._desc-suite2p_behavior+ophys.nwb`. Pass `description` to
 `organize_for_dandi` to name them. They share a `subject_id`, a `session_id` and a `session_start_time`, and the same
-ScanImage record in `processing/ophys`: `scanimage.epoch` in `scanimage_alignment`, the TIFF names and page counts in
+ScanImage record in `processing/ophys`: `scanimage.epoch` in `scanimage_alignment`, the TIFF names and frame counts in
 `scanimage_files`, and every frame's number and time in `scanimage_frames`. Comparing those tells whether two files come
 from one acquisition. There's no derived ID to trust instead.

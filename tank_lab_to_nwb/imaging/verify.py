@@ -68,12 +68,21 @@ def _read_headers(tiff_paths):
         with tifffile.TiffFile(path) as tif:
             tif.pages.cache = False
             tif.pages.useframes = False
-            times = []
+            times, channels = [], 1
             for page_index, page in enumerate(tif.pages):
                 text = page.description
                 if page_index == 0:
                     tags = page.tags
                     files.append(dict(file_name=path.name, software=tags["Software"].value if "Software" in tags else "", artist=tags["Artist"].value if "Artist" in tags else "", n_frames=0))
+                    channels = (
+                        2
+                        if re.search(
+                            r"^SI\.hChannels\.channelSave = \[\s*1[ ;]+2\s*\]\s*$", files[-1]["software"], re.MULTILINE
+                        )
+                        else 1
+                    )
+                if page_index % channels:
+                    continue
                 files[-1]["n_frames"] += 1
                 times.append(float(_field(text, "frameTimestamps_sec")))
                 epochs.add(_field(text, "epoch"))
@@ -156,10 +165,12 @@ def _check_pixels(file, acquisition, headers, limit):
         with tifffile.TiffFile(path) as tif:
             tif.pages.cache = False
             for page in tif.pages:
-                pixels = page.asarray()
                 key = (file_index, int(page.dataoffsets[0]))
                 used = []
                 on_page = [field for field in here if key in positions[field.label]]
+                if not on_page or all(positions[field.label][key] >= sets[field.label].shape[0] for field in on_page):
+                    continue
+                pixels = page.asarray()
                 for field in on_page:
                     position = positions[field.label][key]
                     used.append(field.rows)
@@ -190,6 +201,30 @@ def _expected_field_times(field, headers, acquisition):
         return np.concatenate([np.array(times) for times in ordered.values()])
     line_period = float(_field(headers["files"][0]["software"], r"SI\.hRoiManager\.linePeriod"))
     return headers["columns"]["timestamp"][field.frame_indices] + field.rows[0] * line_period
+
+
+def check_gating_trace(file, prepared, headers, limit=None):
+    path = "acquisition/PhotostimGating"
+    acquisition = prepared.acquisition
+    two_channels = acquisition.layout.channels == (1, 2)
+    if (path in file) != two_channels:
+        raise RoundTripError("photostim gating presence differs from saved channels")
+    if not two_channels:
+        return
+    count = (
+        prepared.frame_times.size
+        if limit is None
+        else min(prepared.frame_times.size, limit * acquisition.layout.n_planes)
+    )
+    expected = []
+    for source, info in zip(headers["paths"], headers["files"]):
+        with tifffile.TiffFile(source) as tif:
+            for index in range(min(info["n_frames"], count - len(expected))):
+                expected.append(tif.pages[2 * index + 1].asarray().mean(dtype="float64"))
+        if len(expected) == count:
+            break
+    _equal(file[f"{path}/data"][()], expected, "photostim gating means")
+    _equal(file[f"{path}/timestamps"][()], prepared.frame_times[:count], "photostim gating timestamps")
 
 
 def verify_imaging(prepared, nwbfile_path, tiff_paths, max_frames_per_plane=None, extra_alignment_rows=()):
@@ -223,5 +258,6 @@ def verify_imaging(prepared, nwbfile_path, tiff_paths, max_frames_per_plane=None
                 _equal(file[f"acquisition/FlybackLinesPlane{plane}/timestamps"][()], expected, f"plane {plane} flyback timestamps")
         for series in prepared.in_progress:
             _check_series(file["processing/behavior"], series)
+        check_gating_trace(file, prepared, headers, max_frames_per_plane)
         checked = _check_pixels(file, acquisition, headers, max_frames_per_plane)
     return dict(frames_checked=checked, frames_in_tiffs=int(numbers.size), packets_checked=len(headers["packets"]))
