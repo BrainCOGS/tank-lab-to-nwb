@@ -14,10 +14,11 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
    iteration counter, or one pulse per iteration) and pulses another at each trial's start (see "Which lines" below).
    `u19_alignment.ephys.pulses.pipeline_sync` is U19's `BehaviorSync.make` from those lines on, the same code U19
    runs (U19-pipeline-python `packages/u19-alignment`, pinned in `pyproject.toml`), and gives each logged iteration a
-   sample of the sync file: `iteration_idx_vector[trial][iteration]`. Its time is that sample over the sync file's rate. One for one:
-   nothing is fitted, nothing is rejected, and no limit applies to how far a pulse sits from ViRMEn's logged time.
-3. **Which vectors:** the regular ones when the pipeline's regular matching succeeds (`regular_sync_status` 1), the
-   fixed ones when its fix path succeeds (`fixed_sync_status` 1), as `BehaviorSync.sync_data` stores them.
+   sample of the sync file: `iteration_idx_vector[trial][iteration]`. Its time is the edge of the pulse that index was
+   found from (`iteration_time`, below). One for one: nothing is fitted, nothing is rejected, and no limit applies to how
+   far a pulse sits from ViRMEn's logged time.
+3. **Which vectors:** the regular ones when the pipeline's regular matching succeeds (`regular_sync_status` 1), as
+   `BehaviorSync.sync_data` stores them. The fix path no longer succeeds (see "Sessions the old fix path synced").
 4. **The behavior goes onto those times** through `VirmenDataInterface`'s alignment (`virmen.interface.aligned_session`):
    every logged frame (iteration, ITI included) is replaced by its iteration's time. A time that isn't an iteration's,
    such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its
@@ -49,8 +50,9 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
 `--ttl-threshold-volts`) overrides any of the three for a rig wired otherwise. What was read, and why, is in
 `ephys_sync_alignment` (`lines.*`). On Ryan's rig the pulses are one per iteration (`pulse_signal`), and the first
 iteration's pulse can come up to 4.65 ms before its trial pulse; the shared code assigns iteration pulses to trials from
-6 ms before each trial pulse, so it isn't counted in the previous trial, and the pipeline keeps the trial pulse as the
-first iteration's index.
+6 ms before each trial pulse, so it isn't counted in the previous trial. A pulse up to 10 ms ahead (recording 888 has
+6.20 and 7.42 ms) is moved into its trial when both trials' counts then match the log. The pipeline keeps the trial pulse
+as the first iteration's index; the file times the first iteration by its own pulse.
 
 ## The two departures
 
@@ -89,12 +91,16 @@ the conversion).
 `params_rate` is far from both: on S3 imec1, `sample / 30000` is 87 ms from `sample / imSampRate` at the end of the file.
 The DB's `CuratedClustersIteration` digitizes those spike times.
 
-### `iteration_time`: the pipeline's index or the line's edge
+### `iteration_time`: the line's edge or the pipeline's index
 
 | Value | Iteration time | |
 |---|---|---|
-| `pipeline_index` (default) | `iteration_idx_vector / rate` | The rule. |
-| `edge` | `(edge - 0.5) / rate` | Departure: the edge the pipeline found the index from. |
+| `edge` (default) | `(edge - 0.5) / rate` | The edge of each iteration's own pulse, the first iteration's included. u19_alignment's one method, also used by U19's reference test. |
+| `pipeline_index` | `iteration_idx_vector / rate` | The index BehaviorSync stores, what the DB's `CuratedClustersIteration` uses. |
+
+Why `edge`: in pulse_signal mode the stored index puts every trial's first iteration at the trial pulse. On Ryan Cho's
+2026-01-21 session that is -4.65 to +4.26 ms from its own pulse (median -1.96 ms; all 286 trials more than 1 ms off),
+far more than the probe map's residual (below).
 
 In counter_bit0 mode the pipeline stores each later iteration's index 6 samples (1.20 ms at 5 kHz, 31 samples or
 1.02 ms at a OneBox's 30.3 kHz) before the line's edge, and the first iteration's 1 sample before: it adds the trial's
@@ -158,7 +164,7 @@ the raw file's sample 0: its DB parameters trim nothing, and on S3 the CatGT sor
 
 | Source | Size | Seen in the file as |
 |---|---|---|
-| Iteration time | the sync file's sample period (0.2 ms at 5 kHz), plus 1.2 ms early under `pipeline_index` | `pipeline.index_lag_seconds` |
+| Iteration time | the sync file's sample period (0.2 ms at 5 kHz); under `pipeline_index`, 1.2 ms early in counter_bit0 mode and the trial pulse for each first iteration | `pipeline.index_lag_seconds` |
 | Delay from ViRMEn's logged time to its digital output | not measured; under the rule it doesn't matter for spike alignment, because iterations are timed by their output | `ephys_iteration_edges` against ViRMEn's own times |
 | Probe drift, `meta_rates` | up to tens of ms per hour (S3 imec0: 41 ms) | `<probe>.sync_correction_ms` |
 | Probe drift, `sync_edges` | about 20 µs (60 µs edge scatter averaged over each segment) | `<probe>.map_residual_*` |

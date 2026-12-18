@@ -83,9 +83,10 @@ constraint-dependencies = ["zarr<3"]
 # 0.5.0 (the registry-generated schema) is released on GitHub but not yet on PyPI, so install it from its tag.
 # Drop this source once it's on PyPI. To work on both at once, `uv pip install -e` a local checkout.
 ndx-tank-metadata = { git = "https://github.com/BrainCOGS/ndx-tank-metadata", tag = "v0.5.0" }
-# Lives in the U19 repo (packages/u19-alignment) and isn't on PyPI. Pinned to a commit: U19-pipeline-python#279, the
-# ephys (#276: OneBox analog TTLs, the 6 ms lead window, the probe clock fit) and imaging (#278) halves combined. U19
+# Lives in the U19 repo (packages/u19-alignment) and isn't on PyPI. Pinned to a commit: U19-pipeline-python
+# tabedzki/fix/ephys-review (144ce4a, on #280), the ephys (#276: OneBox analog TTLs, the 6 ms lead window, the probe
+# clock fit, plus the R3 review fixes) and imaging (#278) halves combined. U19
 # resolves this name to its workspace
 # copy through an override, so this pin only matters when the converter is installed on its own.
-u19-alignment = { git = "https://github.com/BrainCOGS/U19-pipeline-python", subdirectory = "packages/u19-alignment", rev = "091611095a7d75b032fce3ec6008556c507cb7d1" }
+u19-alignment = { git = "https://github.com/BrainCOGS/U19-pipeline-python", subdirectory = "packages/u19-alignment", rev = "144ce4a8972ae96d290ef82958f5e11fb926e3d6" }
 

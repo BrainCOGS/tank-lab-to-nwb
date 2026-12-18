@@ -123,7 +123,7 @@ def test_u19_call_shape_writes_verified_units_with_the_metadata_edits(session, t
         assert nwbfile.subject.sex == "M" and nwbfile.subject.species == "Mus musculus"
         assert nwbfile.subject.date_of_birth.date().isoformat() == "2026-01-02"
         alignment = nwbfile.processing["ecephys"]["ephys_sync_alignment"].to_dataframe().set_index("key")["value"]
-        assert (alignment["probe_clock"], alignment["iteration_time"]) == ("sync_edges", "pipeline_index")
+        assert (alignment["probe_clock"], alignment["iteration_time"]) == ("sync_edges", "edge")
         assert nwbfile.session_start_time.isoformat().startswith("2024-07-27T13:59:44")
 
 

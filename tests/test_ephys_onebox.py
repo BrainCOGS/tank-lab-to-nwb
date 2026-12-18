@@ -162,15 +162,15 @@ def test_digital_onebox_still_takes_the_busier_bit_as_iteration(tmp_path, monkey
 
 
 def test_onebox_iterations_take_their_pulses_and_map_to_the_probe(onebox):
-    sync = build_session_sync(onebox["raw"], onebox["log"], file="log.mat", iteration_time="edge")
+    sync = build_session_sync(onebox["raw"], onebox["log"], file="log.mat")
     assert (sync.pipeline.regular_sync_status, sync.pipeline.mode, sync.vectors) == (1, "pulse_signal", "regular")
     assert sync.lines["source"] == "analog"
     # Every logged iteration is timed, the early first pulse of trial 2 included (the 4 ms window lost it, I8).
     assert [np.size(v) for v in sync.iteration_idx_vector] == [t.size for _, t in onebox["schedule"]]
     for t, (edges, truth) in enumerate(zip(sync.edges, onebox["iteration_rises"], strict=True)):
-        # The pipeline keeps the trial pulse as iteration 1; every later iteration is at its own pulse.
-        assert edges[0] == onebox["trial_rises"][t]
-        assert np.array_equal(edges[1:], truth[1:])
+        # Every iteration at its own pulse, iteration 1 too; the pipeline's index keeps the trial pulse for it.
+        assert np.array_equal(edges, truth)
+        assert sync.iteration_idx_vector[t][0] == onebox["trial_rises"][t] - 1
     flat_edges = np.concatenate(sync.edges)
     obx_seconds = (flat_edges - 0.5) / OBX_RATE
     np.testing.assert_allclose(np.concatenate(sync.iteration_seconds) - sync.clock.shift, obx_seconds, atol=1e-9)

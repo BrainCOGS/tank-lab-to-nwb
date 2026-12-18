@@ -234,7 +234,7 @@ def add_units(nwbfile, prepared):
 
 RULE = (
     "The lab's rule (U19 BehaviorSync; SYNC_DATA_PLAN.md): the file's clock is the recording's, t = 0 at the sync stream's first sample. "
-    "Each logged ViRMEn iteration takes the time of its own pulse, iteration_idx_vector / rate, one for one, and the behavior's frames are "
+    "Each logged ViRMEn iteration takes the time of its own pulse, one for one (see iteration_time), and the behavior's frames are "
     "those times. Nothing is fitted to ViRMEn's clock. Spikes are their sample over the probe's rate."
 )
 PROBE_CLOCK_MEANING = {
@@ -243,8 +243,8 @@ PROBE_CLOCK_MEANING = {
     "params_rate": "sample / params.py sample_rate (the nominal 30000), what the DB's CuratedClustering stores; neither calibrated nor drift-corrected.",
 }
 ITERATION_TIME_MEANING = {
-    "pipeline_index": "The rule: the pipeline's stored index over the rate. In counter_bit0 mode that index is pipeline.index_lag_seconds before the line's edge.",
-    "edge": "Departure from the rule: the line's edge itself, half a sample before its first high sample. An index with no edge there keeps the index plus the trial's lag.",
+    "pipeline_index": "The pipeline's stored index over the rate, as BehaviorSync stores it. In counter_bit0 mode that index is pipeline.index_lag_seconds before the line's edge; in pulse_signal mode the first iteration's index is the trial pulse, a few ms from its own pulse.",
+    "edge": "The default (u19_alignment's one method): each iteration at the edge of its own pulse, half a sample before its first high sample, the first iteration's own pulse included in pulse_signal mode. An index with no edge there keeps the index plus the trial's lag.",
 }
 
 

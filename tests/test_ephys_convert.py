@@ -66,10 +66,14 @@ def session(tmp_path, monkeypatch):
 
 
 def test_iterations_take_their_pulses_and_spikes_their_samples(session):
-    sync = build_session_sync(session["raw"], session["log"], file="log.mat", probe_clock="meta_rates")
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", probe_clock="meta_rates", iteration_time="pipeline_index")
     assert (sync.pipeline.regular_sync_status, sync.pipeline.mode, sync.vectors) == (1, "counter_bit0", "regular")
     for got, index in zip(sync.iteration_seconds, sync.iteration_idx_vector):
         assert np.array_equal(got, np.asarray(index) / NIDQ_RATE)
+    # The default times each iteration by the edge its index was found from.
+    default = build_session_sync(session["raw"], session["log"], file="log.mat", probe_clock="meta_rates")
+    for got, edges in zip(default.iteration_seconds, default.edges):
+        assert np.all(edges >= 0) and np.array_equal(got, (edges - 0.5) / NIDQ_RATE)
     frames = next(s.timestamps for s in sync.session.series if s.clock == "all")
     assert np.array_equal(frames, np.concatenate(sync.iteration_seconds))
     samples = np.array([0, 12345, session["n_ap"] - 1])
@@ -97,7 +101,7 @@ def test_virmen_borrowed_vectors_only_when_asked(session):
     word.view(np.int16).tofile(next(session["raw"].glob("*.nidq.bin")))
     with pytest.raises(SessionSyncError, match="allow_virmen_borrowed"):
         build_session_sync(session["raw"], session["log"], file="log.mat")
-    sync = build_session_sync(session["raw"], session["log"], file="log.mat", allow_virmen_borrowed=True)
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", allow_virmen_borrowed=True, iteration_time="pipeline_index")
     assert sync.vectors == "virmen_borrowed"
     for got, index in zip(sync.iteration_seconds, sync.pipeline.iteration_idx_vector_from_virmen):
         assert np.array_equal(got, np.asarray(index) / NIDQ_RATE)
@@ -122,7 +126,7 @@ def test_whole_conversion_reads_back(session, monkeypatch):
         assert len(nwbfile.electrodes) == 384
         alignment = nwbfile.processing["ecephys"]["ephys_sync_alignment"].to_dataframe().set_index("key")["value"]
         assert alignment["pipeline.index_lag_seconds"] == repr(6 / NIDQ_RATE)
-        assert (alignment["probe_clock"], alignment["iteration_time"], alignment["vectors"]) == ("sync_edges", "pipeline_index", "regular")
+        assert (alignment["probe_clock"], alignment["iteration_time"], alignment["vectors"]) == ("sync_edges", "edge", "regular")
         assert nwbfile.session_start_time.isoformat().startswith("2024-07-27T13:59:44")
         sorting = nwbfile.processing["ecephys"]["sorting_imec0"].to_dataframe().set_index("key")["value"]
         assert sorting["sorter"] == "Kilosort 4" and sorting["sorter_version"] == "4.0.37"
