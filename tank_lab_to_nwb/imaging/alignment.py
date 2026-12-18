@@ -1,35 +1,129 @@
-"""Put imaging frames on the behavior clock using the I2C packets ViRMEn sends. See docs/imaging-timing.md."""
+"""Put imaging frames on the behavior clock using the I2C packets ViRMEn sends. See docs/imaging-timing.md.
 
+The clock fit, the packet matching and the frame labels are u19_alignment's (BrainCOGS/U19-pipeline-python,
+packages/u19-alignment), the same code the U19 pipeline uses. What stays here is NWB-specific: the time-zero shift, the
+trial in progress as series, and the rows that tell a reader how the alignment was made.
+"""
+
+import hashlib
 import json
 from dataclasses import dataclass, replace
 from datetime import timedelta
 
 import numpy as np
+from u19_alignment.behavior import IterationClock, iteration_clock
+from u19_alignment.imaging import clock as _clock
+from u19_alignment.imaging.clock import (
+    MAX_RATE_DIFFERENCE_PPM,
+    MAX_REJECTED_FRACTION,
+    MAX_RESIDUAL_SECONDS,
+    MIN_PACKETS,
+    RESIDUAL_PERCENTILES,
+    AlignmentError,
+    ClockFit,
+    FrameTimes,
+    fit_clock,
+    fit_frame_times,
+    match_packets,
+)
+from u19_alignment.imaging.labels import frame_labels, trial_fully_imaged
 
 from ..virmen.loader import records
 from ..virmen.session import Series, encode_setting
 from .scanimage import SPLIT_SOURCE, STACK_SOURCE
 
-MIN_PACKETS = 100
-# Rejection follows the Python port of the pipeline's sync: more than max(5 MADs, 5 ms) from the line, until the kept set
-# stops changing. The canonical MATLAB fits no line; it only labels frames.
-_REJECT_MADS, _REJECT_FLOOR_SECONDS = 5.0, 0.005
-# Beyond these the two clocks aren't related by a line, so the session needs a person to look at it.
-MAX_RATE_DIFFERENCE_PPM = 100.0
-MAX_REJECTED_FRACTION = 0.05
-MAX_RESIDUAL_SECONDS = 0.010
+__all__ = [
+    "AlignmentError",
+    "ClockFit",
+    "FrameTimes",
+    "ImagingAlignment",
+    "IterationClock",
+    "align",
+    "alignment_rows",
+    "fit_clock",
+    "frame_labels",
+    "iteration_clock",
+    "match_packets",
+    "trial_fully_imaged",
+]
+
 # SyncImagingBehavior warns about interior stretches without packets longer than this (cfg.minBehaviorSecs).
 PACKET_GAP_SECONDS = 2.0
 
 METHOD = (
-    "A straight line from each packet's logged iteration time on ViRMEn's elapsed clock to its arrival on the ScanImage clock. Each trial's "
-    "first iteration is excluded. Start with ordinary least squares. Then reject packets further from the median residual than max(5 x MAD, "
-    "5 ms), with MAD scaled by 1.4826 and taken over the kept packets, refit by least squares on the rest, and repeat until the kept set stops changing."
+    _clock.METHOD + " One line per ScanImage acquisition and per ViRMEn clock run (a block whose first iteration is "
+    "earlier than the previous block's last starts a new run, because ViRMEn was restarted)."
+)
+QC = (
+    f"A line is accepted only if the clocks differ in rate by at most {MAX_RATE_DIFFERENCE_PPM:g} ppm and at least "
+    f"{MIN_PACKETS} matched packets are eligible after excluding each trial's first iteration. At most "
+    f"{MAX_REJECTED_FRACTION:.0%} of eligible packets may be rejected. The {RESIDUAL_PERCENTILES[0]}st and "
+    f"{RESIDUAL_PERCENTILES[1]}th percentiles of residuals across eligible packets, including packets rejected from the line, "
+    f"must both be within {MAX_RESIDUAL_SECONDS * 1e3:g} ms of zero."
 )
 SEND_LATENCY = (
     "A constant, not corrected: the fit can't see the delay between the logged iteration time and the packet's arrival, so frame times run early by "
     "that delay. It wasn't measured, and the ViRMEn source sets no upper bound, because packets go out from a separate thread after the iteration's work."
 )
+
+
+@dataclass(frozen=True)
+class ImagingAlignment:
+    """u19_alignment's answer for one acquisition: what prepare_session needs, and what a caller may compute beforehand.
+
+    `packet_elapsed` is per packet of the acquisition (its iteration's time on its run's elapsed clock), `frame_times`
+    the fits and per-frame times on each run's elapsed clock, and `labels` the output of u19_alignment's frame_labels.
+    Use `align` to bind the result to its TIFF timing and log.
+    """
+
+    clock: IterationClock
+    packet_elapsed: np.ndarray
+    frame_times: FrameTimes
+    labels: dict
+    source_digest: str = ""
+
+
+def alignment_input_digest(acquisition, clock):
+    """Record the frame times, I2C packets and iteration clock the fits and labels depend on."""
+    digest = hashlib.sha256()
+
+    def add(values, dtype):
+        data = np.asarray(values, dtype=dtype).tobytes()
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data)
+
+    add(acquisition.frames["timestamp"], "<f8")
+    add(acquisition.frames["acquisition_number"], "<i8")
+    add(acquisition.packets["timestamp"], "<f8")
+    for key in ("frame_index", "block", "trial", "iteration"):
+        add(acquisition.packets[key], "<i8")
+    add(clock.trials_per_block, "<i8")
+    add(clock.block_runs, "<i8")
+    add(clock.in_progress or (), "<i8")
+    for key in sorted(clock):
+        start, times = clock[key]
+        add(key, "<i8")
+        add(start, "<f8")
+        add(times, "<f8")
+    return digest.hexdigest()
+
+
+def align(acquisition, log):
+    """Align one acquisition to its log with u19_alignment, strictly: a wrong log or a failed quality check raises."""
+    clock = iteration_clock(log)
+    packets = acquisition.packets
+    elapsed = match_packets(packets, clock)
+    found = fit_frame_times(acquisition.frames["timestamp"], acquisition.frames["acquisition_number"], packets, clock)
+    labels = frame_labels(acquisition, clock.trials_per_block, clock)
+    return ImagingAlignment(clock, elapsed, found, labels, alignment_input_digest(acquisition, clock))
+
+
+def gate_residuals_ms(fit, times, elapsed, iterations):
+    """The residual percentiles the quality check gates on: over eligible packets, including those rejected from the fit."""
+    residual = np.asarray(times) - (fit.slope * np.asarray(elapsed) + fit.intercept)
+    low, high = np.percentile(residual[np.asarray(iterations) > 1], RESIDUAL_PERCENTILES) * 1e3
+    return float(low), float(high)
+
 
 _IN_PROGRESS_FIELDS = {
     "time": ("seconds", "Seconds since this trial started."),
@@ -38,73 +132,6 @@ _IN_PROGRESS_FIELDS = {
     "collision": ("n.a.", "Whether the animal was colliding with a wall."),
     "sensorDots": ("dots", "Raw motion sensor readings."),
 }
-
-
-class AlignmentError(ValueError):
-    """The packets don't tie these frames to this log."""
-
-
-@dataclass(frozen=True)
-class ClockFit:
-    """scanimage_time = slope * elapsed + intercept, from packets matched to logged iterations."""
-
-    slope: float
-    intercept: float
-    used: np.ndarray  # per packet, whether it was fit
-    n_packets: int
-    n_first_iteration: int
-    n_rejected: int
-    residual_ms: dict  # over all packets, including rejected ones
-    kept_std_ms: float
-    within_5ms_fraction: float
-
-    def to_elapsed(self, scanimage_time):
-        return (np.asarray(scanimage_time, dtype="float64") - self.intercept) / self.slope
-
-
-def fit_clock(times, elapsed, iterations):
-    """Fit the line, rejecting late packets. A trial's first iteration isn't fit, because it's always sent late."""
-    times, elapsed, iterations = (np.asarray(v) for v in (times, elapsed, iterations))
-    if times.size < MIN_PACKETS:
-        raise AlignmentError(f"only {times.size} I2C packets match the log, too few to fit the clocks; {MIN_PACKETS} are needed")
-    center = elapsed.mean()
-    eligible = iterations > 1
-    if eligible.sum() < MIN_PACKETS:
-        raise AlignmentError(f"only {eligible.sum()} usable I2C packets match the log; {MIN_PACKETS} are needed")
-    keep = eligible.copy()
-    slope, intercept = np.polyfit(elapsed[keep] - center, times[keep], 1)
-    for _ in range(50):
-        residual = times - (slope * (elapsed - center) + intercept)
-        middle = np.median(residual[keep])
-        mad = 1.4826 * np.median(np.abs(residual[keep] - middle))
-        new_keep = eligible & (np.abs(residual - middle) <= max(_REJECT_MADS * mad, _REJECT_FLOOR_SECONDS))
-        if np.array_equal(new_keep, keep):
-            break
-        keep = new_keep
-        slope, intercept = np.polyfit(elapsed[keep] - center, times[keep], 1)
-    intercept = intercept - slope * center
-    residual = times - (slope * elapsed + intercept)
-    ppm = abs(slope - 1) * 1e6
-    if ppm > MAX_RATE_DIFFERENCE_PPM:
-        raise AlignmentError(f"the clocks differ in rate by {ppm:.0f} ppm, more than the {MAX_RATE_DIFFERENCE_PPM:.0f} ppm allowed")
-    n_rejected = int(eligible.sum() - keep.sum())
-    if n_rejected > MAX_REJECTED_FRACTION * eligible.sum():
-        raise AlignmentError(f"{n_rejected} of {eligible.sum()} packets are off the line, so one line doesn't fit this session")
-    low, high = np.percentile(residual, [1, 99])
-    if max(abs(low), abs(high)) > MAX_RESIDUAL_SECONDS:
-        raise AlignmentError(f"packets are {low * 1e3:.1f} to {high * 1e3:.1f} ms from the line, so one line doesn't fit this session")
-    p1, p50, p99 = np.percentile(residual, [1, 50, 99]) * 1e3
-    return ClockFit(
-        slope=float(slope),
-        intercept=float(intercept),
-        used=keep,
-        n_packets=int(times.size),
-        n_first_iteration=int((~eligible).sum()),
-        n_rejected=n_rejected,
-        residual_ms=dict(min=float(residual.min() * 1e3), p1=float(p1), p50=float(p50), p99=float(p99), max=float(residual.max() * 1e3)),
-        kept_std_ms=float(residual[keep].std() * 1e3),
-        within_5ms_fraction=float((np.abs(residual) < 0.005).mean()),
-    )
 
 
 def _saved_iterations(log):
@@ -130,106 +157,6 @@ TIME_OFFSET = {
 def _in_progress_trial(blocks):
     """The block and trial numbers of the trial running at save, which comes after the block's saved trials."""
     return len(blocks), len(records(blocks[-1]["trial"])) + 1
-
-
-def iteration_clock(log):
-    """Each trial's elapsed-clock start and per-iteration times, including the trial that was running when the log was saved."""
-    blocks = records(log["block"])
-    clock = {}
-    for block_number, block in enumerate(blocks, start=1):
-        for trial_number, trial in enumerate(records(block["trial"]), start=1):
-            clock[(block_number, trial_number)] = (float(np.asarray(trial["start"]).item()), np.asarray(trial["time"], dtype="float64").ravel())
-    count, current = _saved_iterations(log)
-    if count and blocks:
-        clock[_in_progress_trial(blocks)] = (float(np.asarray(current["start"]).item()), np.asarray(current["time"], dtype="float64").ravel()[:count])
-    return clock
-
-
-def match_packets(packets, clock):
-    """The elapsed time of each packet's iteration. Every packet must be a logged iteration, in order."""
-    blocks, trials, iterations = packets["block"], packets["trial"], packets["iteration"]
-    elapsed = np.empty(blocks.size, dtype="float64")
-    for position, (block, trial, iteration) in enumerate(zip(blocks.tolist(), trials.tolist(), iterations.tolist())):
-        start, times = clock.get((block, trial), (None, ()))
-        if start is None or not 1 <= iteration <= len(times):
-            raise AlignmentError(f"no logged iteration for I2C packet {position}: block {block}, trial {trial}, iteration {iteration}. Is this the wrong log for these TIFFs?")
-        elapsed[position] = start + times[iteration - 1]
-    order = np.stack((blocks, trials, iterations), axis=1)
-    if len(order) > 1:
-        differences = order[1:] - order[:-1]
-        first_change = np.argmax(differences != 0, axis=1)
-        step = differences[np.arange(len(differences)), first_change]
-        if np.any(step <= 0):
-            raise AlignmentError(f"I2C packets are out of order at packet {int(np.argmax(step <= 0)) + 1}")
-    return elapsed
-
-
-def trial_fully_imaged(iteration_times, frames, frame_times, packet_times, packet_iterations, frame_period):
-    """Whether the acquisition ran from a trial's first logged iteration to its last, give or take one frame.
-
-    Port of trialFullyImaged.m (U19-pipeline-matlab#72). `frames` are the trial's labelled frames; `packet_times` and
-    `packet_iterations` are per frame, from its first packet (NaN time where none). The median packet-minus-iteration
-    offset places the trial on the ScanImage clock, so the late first and end-of-trial packets don't move it. A trial
-    whose log has no iteration times can't be judged and counts as imaged. One acquisition only: the reader refuses more.
-    """
-    iteration_times = np.asarray(iteration_times, dtype="float64").ravel()
-    times, iterations = packet_times[frames], packet_iterations[frames]
-    has = ~np.isnan(times) & (iterations >= 1) & (iterations <= iteration_times.size)
-    if not has.any():
-        return iteration_times.size == 0
-    offset = np.median(times[has] - iteration_times[iterations[has] - 1])
-    return bool(frame_times[0] - frame_period <= offset + iteration_times[0] and offset + iteration_times[-1] <= frame_times[-1] + frame_period)
-
-
-def frame_labels(acquisition, trials_per_block, clock=None):
-    """Per frame, the behavior block, trial and iteration as SyncImagingBehavior stores them in the pipeline (0 = none).
-
-    This follows the canonical MATLAB: the first packet of each frame, interior frames with no packet repeating the last
-    frame that had one, nothing before the first or after the last packet, and frames of a trial absent from the log (the
-    one running when ViRMEn stopped) cleared. With `clock` (from iteration_clock), a logged trial that imaging started or
-    stopped partway through is cleared too, as U19-pipeline-matlab#72 does; those trials are listed under `partly_imaged`.
-    These labels mark which header received a packet, so at a trial's onset the first labelled frame can have started just
-    before the trial or run up to a frame late. Use the frame timestamps to decide which frames fall in a trial.
-    """
-    n_frames = acquisition.frames["frame_number"].size
-    labels = np.zeros((3, n_frames), dtype="int64")
-    packets = acquisition.packets
-    has_packet = np.zeros(n_frames, dtype=bool)
-    frame_index = packets["frame_index"]
-    first = np.ones(frame_index.size, dtype=bool)
-    first[1:] = frame_index[1:] != frame_index[:-1]
-    labels[0, frame_index[first]] = packets["block"][first]
-    labels[1, frame_index[first]] = packets["trial"][first]
-    labels[2, frame_index[first]] = packets["iteration"][first]
-    has_packet[frame_index[first]] = True
-    if has_packet.any():
-        with_packet = np.flatnonzero(has_packet)
-        interior = np.arange(with_packet[0], with_packet[-1] + 1)
-        latest = with_packet[np.searchsorted(with_packet, interior, side="right") - 1]
-        labels[:, interior] = labels[:, latest]
-    for block in np.unique(labels[0][labels[0] > 0]).tolist():
-        in_block = labels[0] == block
-        n_trials = trials_per_block[block - 1] if block <= len(trials_per_block) else 0
-        last_trial = labels[1][in_block].max()
-        if last_trial == n_trials + 1:
-            labels[:, in_block & (labels[1] == last_trial)] = 0
-        elif last_trial > n_trials:
-            raise AlignmentError(f"frames carry trial {last_trial} of block {block}, which has only {n_trials} trials")
-    partly_imaged = []
-    if clock is not None and has_packet.any():
-        frame_times = np.asarray(acquisition.frames["timestamp"], dtype="float64")
-        frame_period = float(np.median(np.diff(frame_times))) if frame_times.size > 1 else 0.0
-        packet_times = np.full(n_frames, np.nan)
-        packet_times[frame_index[first]] = packets["timestamp"][first]
-        pairs = np.unique(labels[:2, labels[0] > 0], axis=1).T.tolist()
-        for block, trial in pairs:
-            in_trial = (labels[0] == block) & (labels[1] == trial)
-            frames = np.arange(np.argmax(in_trial), n_frames - np.argmax(in_trial[::-1]))
-            _, iteration_times = clock.get((block, trial), (None, np.empty(0)))
-            if not trial_fully_imaged(iteration_times, frames, frame_times, packet_times, labels[2], frame_period):
-                labels[:, in_trial] = 0
-                partly_imaged.append((block, trial))
-    return dict(block=labels[0], trial=labels[1], iteration=labels[2], partly_imaged=partly_imaged)
 
 
 def session_start_shift(frame_times):
@@ -315,9 +242,40 @@ def packet_gaps(acquisition):
     return times[with_packet[jumps + 1]] - times[with_packet[jumps] + 1]
 
 
+def _fit_rows(prepared):
+    """The rows of each clock fit: under fit. when there's one, under fit.run<N>. per ViRMEn clock run when there are several."""
+    packets = prepared.acquisition.packets
+    several = len(prepared.fits) > 1
+    rows = [("fit.runs", json.dumps(sorted(prepared.fits)), "ViRMEn clock runs this acquisition's packets reach, each fit separately because ViRMEn's elapsed clock restarted. A frame uses the run of the latest packet at or before it. Frames before the first packet use that packet's run (scanimage_frames.clock_run).")] if several else []
+    for run, fit in prepared.fits.items():
+        these = prepared.packet_run == run
+        low, high = gate_residuals_ms(fit, packets["timestamp"][these], prepared.packet_elapsed[these], packets["iteration"][these])
+        key = f"fit.run{run}." if several else "fit."
+        which = f" Of ViRMEn clock run {run}." if several else ""
+        rows += [
+            (key + "slope", repr(fit.slope), "ScanImage seconds per ViRMEn elapsed second." + which),
+            (key + "intercept", repr(fit.intercept), "ScanImage clock reading when ViRMEn's elapsed clock read zero, in seconds." + which),
+            (key + "clock_offset", repr(prepared.clock_offsets[run]), "Seconds added to elapsed time to get this file's time. Frame time = (frameTimestamps_sec - intercept) / slope + clock_offset." + which),
+            (key + "n_packets", str(fit.n_packets), "Packets matched to logged iterations." + which),
+            (key + "n_first_iteration", str(fit.n_first_iteration), "Packets from a trial's first iteration, which aren't fit because they're always sent late."),
+            (key + "n_rejected", str(fit.n_rejected), "Packets rejected from the fit as off the line."),
+            (key + "gate_residual_p1_ms", repr(low), "1st percentile of residuals across eligible packets, including rejected packets. A trial's first iteration is ineligible."),
+            (key + "gate_residual_p95_ms", repr(high), "95th percentile of residuals across eligible packets, including rejected packets. A trial's first iteration is ineligible."),
+            (key + "residual_min_ms", repr(fit.residual_ms["min"]), "Lowest packet residual, over all packets."),
+            (key + "residual_p1_ms", repr(fit.residual_ms["p1"]), "1st percentile of packet residuals, over all packets."),
+            (key + "residual_p50_ms", repr(fit.residual_ms["p50"]), "Median packet residual, over all packets."),
+            (key + "residual_p95_ms", repr(fit.residual_ms["p95"]), "95th percentile of packet residuals, over all packets."),
+            (key + "residual_p99_ms", repr(fit.residual_ms["p99"]), "99th percentile of packet residuals, over all packets. Stalls make up about 1 % of packets on some rigs, so this can pass 10 ms on a good line."),
+            (key + "residual_max_ms", repr(fit.residual_ms["max"]), "Highest packet residual, over all packets. Packets are sent late, not early, so this says how late, not how wrong the frame times are."),
+            (key + "kept_std_ms", repr(fit.kept_std_ms), "Standard deviation of the residuals of the fit packets. Residuals show how far packets sit from the line, not frame-time error."),
+            (key + "within_5ms_fraction", repr(fit.within_5ms_fraction), "Fraction of all packets within 5 ms of the line."),
+        ]
+    return rows
+
+
 def alignment_rows(prepared):
     """(key, value, meaning) for everything a reader needs to judge the alignment."""
-    fit, acquisition = prepared.fit, prepared.acquisition
+    acquisition = prepared.acquisition
     gaps = packet_gaps(acquisition)
     rois = [] if len(acquisition.fields) <= acquisition.layout.n_planes and len({field.number for field in acquisition.fields}) == 1 else [
         row
@@ -336,21 +294,11 @@ def alignment_rows(prepared):
         ("acquisition.completeness", acquisition.completeness, "Whether these TIFFs are the whole acquisition, as far as they can show."),
         *rois,
         *([("acquisition.split_packet_changes", str(acquisition.split_packet_changes), "I2C packets whose time the splitter changed, because they shared their frame's time. The lowest ROI's rounded value is the one stored and fit.")] if acquisition.source == SPLIT_SOURCE else []),
-        ("labels.partly_imaged_trials", json.dumps([f"{block}/{trial}" for block, trial in prepared.labels["partly_imaged"]]), "Logged trials (block/trial) that imaging started or stopped partway through. Their frames get no behavior labels, as in the pipeline's SyncImagingBehavior since U19-pipeline-matlab#72. Their behavior is still in the trials table."),
-        ("fit.method", METHOD, "How frames were put on the behavior clock. No wall clock is involved."),
-        ("fit.slope", repr(fit.slope), "ScanImage seconds per ViRMEn elapsed second."),
-        ("fit.intercept", repr(fit.intercept), "ScanImage clock reading when ViRMEn's elapsed clock read zero, in seconds."),
-        ("fit.clock_offset", repr(prepared.clock_offset), "Seconds added to elapsed time to get this file's time. Frame time = (frameTimestamps_sec - intercept) / slope + clock_offset."),
-        ("fit.n_packets", str(fit.n_packets), "Packets matched to logged iterations."),
-        ("fit.n_first_iteration", str(fit.n_first_iteration), "Packets from a trial's first iteration, which aren't fit because they're always sent late."),
-        ("fit.n_rejected", str(fit.n_rejected), "Packets rejected from the fit as off the line."),
-        ("fit.residual_min_ms", repr(fit.residual_ms["min"]), "Lowest packet residual, over all packets."),
-        ("fit.residual_p1_ms", repr(fit.residual_ms["p1"]), "1st percentile of packet residuals, over all packets."),
-        ("fit.residual_p50_ms", repr(fit.residual_ms["p50"]), "Median packet residual, over all packets."),
-        ("fit.residual_p99_ms", repr(fit.residual_ms["p99"]), "99th percentile of packet residuals, over all packets."),
-        ("fit.residual_max_ms", repr(fit.residual_ms["max"]), "Highest packet residual, over all packets. Packets are sent late, not early, so this says how late, not how wrong the frame times are."),
-        ("fit.kept_std_ms", repr(fit.kept_std_ms), "Standard deviation of the residuals of the fit packets. Residuals show how far packets sit from the line, not frame-time error."),
-        ("fit.within_5ms_fraction", repr(fit.within_5ms_fraction), "Fraction of all packets within 5 ms of the line."),
+        ("labels.partly_imaged_trials", json.dumps([f"{block}/{trial}" for block, trial in prepared.labels["partly_imaged"]]), "Logged trials (block/trial) that imaging started or stopped partway through, or that span two acquisitions. Their frames get no behavior labels, as in the pipeline's SyncImagingBehavior since U19-pipeline-matlab#72. Each is judged over its frames from its first labelled frame to its last. Their behavior is still in the trials table."),
+        ("labels.aborted_trials", json.dumps([f"{block}/{trial}" for block, trial in prepared.labels.get("aborted", [])]), "Trials (block/trial) whose packets name the trial after the block's last logged one: the trial running when ViRMEn stopped the block. Their frames get no behavior labels. As in the pipeline's MATLAB, this is checked in each contiguous run of a block's frames, not over the whole block."),
+        ("fit.method", METHOD, "How frames were put on the behavior clock. No wall clock is involved. The fit and the labels are u19_alignment's, the code the U19 pipeline uses."),
+        ("fit.quality_check", QC, "What a line had to pass to be written."),
+        *_fit_rows(prepared),
         ("fit.send_latency", "not measured", SEND_LATENCY),
         ("fit.frame_time_meaning", "start of frame", "Each timestamp marks the start of a frame; later lines in it were scanned up to one frame period later. The animal saw each iteration after a display delay that isn't measured."),
         ("labels.gaps_over_2s", str(int(np.sum(gaps > PACKET_GAP_SECONDS))), "Interior stretches of frames with no packet lasting over 2 s, which SyncImagingBehavior warns about. The frame label columns repeat the last packet across these. The clock fit doesn't use those labels."),

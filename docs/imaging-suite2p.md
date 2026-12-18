@@ -25,7 +25,8 @@ The raw file can't name this one, because it's written first.
 ## Mark Ioffe's MATLAB Suite2p export
 
 For a session without per-plane NPY output, pass the experiment's `*_suite2pout.mat` as `SUITE2P_SOURCE`. A complete
-`suite2pout/suite2p` or `suite2p` folder beside the source TIFFs takes precedence. The MATLAB export supplies `F`,
+`suite2pout/suite2p` or `suite2p` folder beside the source TIFFs takes precedence when each plane lists the given TIFFs in
+acquisition order. The MATLAB export supplies `F`,
 `Fneu`, masks and the shifted full-frame mean and reference images from `load_suite2p_output.m`. That loader shifts
 planes relative to plane 0 and removes ROIs at the edges. Unshifted crop and detection images remain in the byte-exact
 MATLAB archive. The export does not supply deconvolved traces, cell classifications, or registered pixels. Its file names,

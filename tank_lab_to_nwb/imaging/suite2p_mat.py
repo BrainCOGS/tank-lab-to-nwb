@@ -53,9 +53,14 @@ def load_mark_export(path, acquisition):
     for number in range(nplanes):
         where = f"{path} plane {number}"
         ops = _mat_value(mat["ops"].flat[number])
-        for key in ("filelist", "frames_per_file"):
+        # MATLAB char matrices pad shorter names with spaces. Some exports use numeric first_tiffs flags.
+        for key in ("filelist", "tiff_list", "first_tiffs"):
             if key in ops:
-                ops[key] = np.atleast_1d(ops[key])
+                values = np.atleast_1d(ops[key])
+                if values.dtype.kind == "U":
+                    ops[key] = np.char.rstrip(values, " ")
+        if "frames_per_file" in ops:
+            ops["frames_per_file"] = np.atleast_1d(ops["frames_per_file"])
         # Some Fall.mat exporters omit iplane. The MATLAB loader reads its cells in plane folder order.
         meta = _legacy_metadata(ops, where, "mark-mat", default_plane=number)
         db = meta["db"]

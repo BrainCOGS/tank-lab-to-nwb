@@ -19,14 +19,13 @@ from ..virmen.loader import load_log, records
 from ..virmen.session import NormalizedSession, normalize_log
 from .alignment import (
     AlignmentError,
-    ClockFit,
+    ImagingAlignment,
+    align,
+    alignment_input_digest,
     alignment_rows,
-    fit_clock,
-    frame_labels,
     in_progress_series,
     in_progress_settings,
     iteration_clock,
-    match_packets,
     session_start_shift,
     shifted_session,
 )
@@ -57,26 +56,86 @@ class NoBehaviorPacketsError(AlignmentError):
 
 @dataclass(frozen=True)
 class PreparedSession:
-    """A behavior session and an acquisition on one clock. Whatever gets written next, raw or Suite2p, shares this."""
+    """A behavior session and an acquisition on one clock. Whatever gets written next, raw or Suite2p, shares this.
+
+    There is one clock fit per ViRMEn clock run that this acquisition's packets reach (`fits`, by run); most sessions
+    have one. Each run has its own offset from its elapsed clock to the file's (`clock_offsets`, including the shift).
+    """
 
     session: NormalizedSession
     acquisition: Acquisition
-    fit: ClockFit
-    clock_offset: float  # seconds added to the elapsed clock, including the shift
+    alignment: ImagingAlignment
+    fits: dict  # run -> ClockFit
+    clock_offsets: dict  # run -> seconds added to that run's elapsed clock, including the shift
+    frame_run: np.ndarray  # per frame, the ViRMEn clock run whose fit timed it
     shift_microseconds: int
     frame_times: np.ndarray  # per frame, on the file's clock
     packet_elapsed: np.ndarray
+    packet_run: np.ndarray  # per packet, its block's ViRMEn clock run
     packet_times: np.ndarray  # per packet, on the file's clock
+    packet_used: np.ndarray  # per packet, whether its run's fit used it
     labels: dict
     in_progress: list
 
+    @property
+    def fit(self):
+        """The clock fit, when there is only one."""
+        if len(self.fits) != 1:
+            raise AlignmentError(f"this acquisition has {len(self.fits)} clock fits, one per ViRMEn clock run; use fits")
+        return next(iter(self.fits.values()))
+
+    @property
+    def clock_offset(self):
+        """The offset of the only fitted run."""
+        self.fit  # noqa: B018 (raises unless there is one fit)
+        return self.clock_offsets[next(iter(self.fits))]
+
+    def frame_lines(self, frame_indices):
+        """Per frame, the slope, intercept and offset that time it: time = (timestamp - intercept) / slope + offset."""
+        runs = self.frame_run[frame_indices]
+        slope, intercept, offset = (np.empty(runs.size) for _ in range(3))
+        for run, fit in self.fits.items():
+            these = runs == run
+            slope[these], intercept[these], offset[these] = fit.slope, fit.intercept, self.clock_offsets[run]
+        return slope, intercept, offset
+
     def field_times(self, field):
         """A field's frame times on the file's clock."""
-        return self.fit.to_elapsed(field.timestamps) + self.clock_offset
+        slope, intercept, offset = self.frame_lines(field.frame_indices)
+        return (np.asarray(field.timestamps, dtype="float64") - intercept) / slope + offset
 
 
-def prepare_session(log, tiff_paths, file=None, allow_incomplete=False):
-    """Read and align without writing. `log` is a path or an already decoded log."""
+def _run_offsets(session, clock):
+    """Each ViRMEn clock run's offset to the session clock. The log's blocks of one run must agree on it."""
+    found = {}
+    for offset, run, n_trials in zip(session.coverage.clock["offsets"], clock.block_runs, clock.trials_per_block, strict=True):
+        if n_trials:
+            found.setdefault(run, []).append(float(offset))
+    for run, values in found.items():
+        if len({round(value, 9) for value in values}) != 1:
+            raise AlignmentError(f"the blocks of ViRMEn clock run {run} have different clock offsets {values}")
+    return {run: values[0] for run, values in found.items()}
+
+
+def _check_alignment(alignment, acquisition, log):
+    n_frames, n_packets = acquisition.frames["timestamp"].size, acquisition.packets["timestamp"].size
+    sizes = (alignment.frame_times.times.size, alignment.packet_elapsed.size, *(np.size(alignment.labels[k]) for k in ("block", "trial", "iteration")))
+    if sizes != (n_frames, n_packets, n_frames, n_frames, n_frames):
+        raise AlignmentError(f"the alignment given covers {sizes[0]} frames and {sizes[1]} packets, but the TIFFs hold {n_frames} and {n_packets}")
+    if not alignment.source_digest:
+        raise AlignmentError("compute the reusable alignment with imaging.alignment.align")
+    if alignment.source_digest != alignment_input_digest(acquisition, iteration_clock(log)):
+        raise AlignmentError("the precomputed alignment is for different TIFF timing or log")
+    if np.any(alignment.frame_times.run == 0):
+        raise AlignmentError("the alignment given leaves frames without a clock fit")
+
+
+def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignment=None):
+    """Read and align without writing. `log` is a path or an already decoded log.
+
+    Pass a result from `imaging.alignment.align` to reuse it with the same TIFF timing and behavior log.
+    By default the strict alignment is computed here.
+    """
     if isinstance(log, (str, Path)):
         file = file or log
         log = load_log(log)
@@ -87,33 +146,53 @@ def prepare_session(log, tiff_paths, file=None, allow_incomplete=False):
             "This acquisition has no I2C packets for behavior alignment. "
             "Exclude dark/no-task recordings from this behavior-aligned conversion and select the in-task TIFFs."
         )
-    clock = iteration_clock(log)
-    elapsed = match_packets(packets, clock)
     if np.any(np.diff(packets["timestamp"]) <= 0):
         raise AlignmentError("I2C packet times don't always increase")
-    fit = fit_clock(packets["timestamp"], elapsed, packets["iteration"])
+    if np.any(np.diff(packets["frame_index"]) < 0):
+        raise AlignmentError("I2C packets aren't in frame order")
+    if alignment is None:
+        alignment = align(acquisition, log)
+    else:
+        _check_alignment(alignment, acquisition, log)
+    found, clock = alignment.frame_times, alignment.clock
+    acquisitions = {key[0] for key in found.fits}
+    if len(acquisitions) != 1:
+        raise AlignmentError(f"the alignment has fits for acquisitions {sorted(acquisitions)}, not one")
+    fits = {run: fit for (_, run), fit in found.fits.items()}
     session = normalize_log(log, file=file)
-    offsets = {round(float(offset), 9) for offset in session.coverage.clock["offsets"]}
-    if len(offsets) != 1:
-        raise AlignmentError(f"ViRMEn's clock restarted in this session ({len(offsets)} clock runs), and one line can't span that")
-    offset = float(session.coverage.clock["offsets"][0])
-    shift = session_start_shift(fit.to_elapsed(acquisition.frames["timestamp"]) + offset)
+    offsets = _run_offsets(session, clock)
+    missing = set(fits) - set(offsets)
+    if missing:
+        raise AlignmentError(f"ViRMEn clock runs {sorted(missing)} have packets but no logged trials")
+    frame_offset = np.array([offsets[run] for run in found.run.tolist()], dtype="float64")
+    shift = session_start_shift(found.times + frame_offset)
     session = shifted_session(session, shift)
-    clock_offset = offset + shift / 1e6
-    in_progress, record = in_progress_series(log, clock_offset)
+    clock_offsets = {run: offset + shift / 1e6 for run, offset in offsets.items()}
+    packet_run = np.array([clock.run(int(block)) for block in packets["block"]], dtype="int64")
+    packet_times = np.empty(packet_run.size)
+    packet_used = np.zeros(packet_run.size, dtype=bool)
+    for run, fit in fits.items():
+        these = packet_run == run
+        packet_times[these] = fit.to_elapsed(packets["timestamp"][these]) + clock_offsets[run]
+        packet_used[these] = fit.used
+    in_progress, record = in_progress_series(log, clock_offsets[clock.block_runs[-1]] if clock.block_runs else shift / 1e6)
     if record is not None:
         session = replace(session, settings=[*session.settings, *in_progress_settings(record)])
-    trials_per_block = [len(records(block["trial"])) for block in records(log["block"])]
+    frame_times = found.times + (frame_offset + shift / 1e6)
     return PreparedSession(
         session=session,
         acquisition=acquisition,
-        fit=fit,
-        clock_offset=clock_offset,
+        alignment=alignment,
+        fits=fits,
+        clock_offsets=clock_offsets,
+        frame_run=np.asarray(found.run),
         shift_microseconds=shift,
-        frame_times=fit.to_elapsed(acquisition.frames["timestamp"]) + clock_offset,
-        packet_elapsed=elapsed,
-        packet_times=fit.to_elapsed(packets["timestamp"]) + clock_offset,
-        labels=frame_labels(acquisition, trials_per_block, clock),
+        frame_times=frame_times,
+        packet_elapsed=alignment.packet_elapsed,
+        packet_run=packet_run,
+        packet_times=packet_times,
+        packet_used=packet_used,
+        labels=alignment.labels,
         in_progress=in_progress,
     )
 
@@ -178,6 +257,7 @@ def _add_scanimage_tables(nwbfile, prepared, extra_alignment_rows=()):
         ("behavior_block", "Behavior block as the pipeline's SyncImagingBehavior labels this frame, 0 for none. These labels mark which header got a packet: at a trial's onset, the first labelled frame can have started just before the trial began, or can run up to a frame late. Use the timestamps to find a trial's frames.", _int32(prepared.labels["block"], "behavior_block")),
         ("behavior_trial", "Behavior trial as the pipeline labels this frame. 0 for none, which includes the frames of the trial running when the log was saved and of any trial that imaging started or stopped partway through, because the pipeline clears those trials (alignment row labels.partly_imaged_trials lists the latter). Its packets are in the scanimage_i2c_packets table.", _int32(prepared.labels["trial"], "behavior_trial")),
         ("behavior_iteration", "Per-trial iteration as the pipeline labels this frame, 0 for none.", _int32(prepared.labels["iteration"], "behavior_iteration")),
+        *([("clock_run", "ViRMEn clock run whose fit timed this frame (alignment rows fit.run<N>.*): the run of the latest packet at or before it. Frames before the first packet use that packet's run.", _int32(prepared.frame_run, "clock_run"))] if len(prepared.fits) > 1 else []),
     ]))
     module.add(_table("scanimage_i2c_packets", "Every I2C packet from ViRMEn, as stored in the frame headers.", [
         ("frame_index", "0-based row of the scanimage_frames table whose header holds this packet. It can be the frame after the one the packet's time falls in.", _int32(packets["frame_index"], "frame_index")),
@@ -187,7 +267,7 @@ def _add_scanimage_tables(nwbfile, prepared, extra_alignment_rows=()):
         ("iteration", "1-based iteration within the trial.", _int32(packets["iteration"], "iteration")),
         ("elapsed", "Logged time of that iteration on ViRMEn's elapsed clock, in seconds.", prepared.packet_elapsed),
         ("session_time", "The packet's arrival mapped to this file's time, in seconds since session_start_time.", prepared.packet_times),
-        ("used_in_fit", "Whether this packet was used in the fit.", prepared.fit.used),
+        ("used_in_fit", "Whether this packet was used in its ViRMEn clock run's fit.", prepared.packet_used),
     ]))
     module.add(_table("scanimage_files", "The source TIFFs and their full ScanImage metadata.", [
         ("file_name", "File name.", np.array([file.name for file in acquisition.files], dtype=object)),

@@ -3,6 +3,7 @@
 import json
 import sys
 import warnings
+from dataclasses import replace
 
 import h5py
 import numpy as np
@@ -553,6 +554,26 @@ def test_the_report_lists_the_sentinels_the_file_uses(written):
     assert sentinels["excitation_lambda"]["value"] == "NaN"
 
 
+def test_readback_checks_frame_table_times_against_the_stored_fit(tmp_path, log, tiffs):
+    prepared = prepare_session(log, tiffs, file="session.mat")
+    prepared = replace(prepared, frame_times=prepared.frame_times + 0.001)
+    path = tmp_path / "inconsistent_times.nwb"
+    with NWBHDF5IO(str(path), "w") as io:
+        io.write(build_imaging_nwbfile(prepared, max_frames_per_plane=2))
+    with pytest.raises(RoundTripError, match="frame session times from the stored fit"):
+        verify_imaging(prepared, path, tiffs, max_frames_per_plane=2)
+
+
+def test_report_describes_the_actual_fit_quality_gate(written):
+    prepared, path, *_ = written
+    rows = _alignment(path)
+    assert "at least 100 matched packets are eligible" in rows["fit.quality_check"]
+    assert "including packets rejected from the line" in rows["fit.quality_check"]
+    assert "each contiguous run of a block" in dict(
+        (key, meaning) for key, _, meaning in alignment.alignment_rows(prepared)
+    )["labels.aborted_trials"]
+
+
 def test_more_alignment_rows_can_be_added_and_are_verified(tmp_path, log, tiffs):
     path = tmp_path / "out.nwb"
     prepared = prepare_session(log, tiffs, file="session.mat")
@@ -565,13 +586,19 @@ def test_more_alignment_rows_can_be_added_and_are_verified(tmp_path, log, tiffs)
         verify_imaging(prepared, path, tiffs, max_frames_per_plane=2)
 
 
-def test_interleaved_channels_keep_one_frame_clock(tmp_path, log):
+@pytest.mark.parametrize("channel_save", ["[1 2]", "[1;\t2]"])
+def test_interleaved_channels_keep_one_frame_clock(tmp_path, log, channel_save):
     def gating(number, rows, cols):
         return -frame_pixels(number, rows, cols)
 
     # An odd file boundary and partial final volume test that depth continues across TIFFs.
     paths = write_acquisition(
-        tmp_path, 801, frames_per_file=301, packets=_frame_packets(log, 801), gating_pixels=gating
+        tmp_path,
+        801,
+        frames_per_file=301,
+        packets=_frame_packets(log, 801),
+        software_text=software(**{"SI.hChannels.channelSave": channel_save}),
+        gating_pixels=gating,
     )
     output = tmp_path / "interleaved.nwb"
     prepared = convert_session(log, paths, output, file="session.mat")
@@ -603,3 +630,97 @@ def test_no_task_recording_has_actionable_exclusion(tmp_path, log, monkeypatch, 
     assert error.value.code == 2
     assert "Exclude dark/no-task" in capsys.readouterr().err
     assert not list((tmp_path / "output").glob("*.nwb"))
+
+
+def test_frame_times_and_labels_are_u19_alignments(log, tiffs):
+    """The converter adds only the session offset: frame times and labels are u19_alignment's, computed here on their own."""
+    from u19_alignment.behavior import IterationClock
+    from u19_alignment.imaging.clock import fit_frame_times
+    from u19_alignment.imaging.labels import frame_labels
+
+    prepared = prepare_session(log, tiffs, file="session.mat")
+    acquisition = read_acquisition(tiffs)
+    clock = IterationClock.from_log(log)
+    found = fit_frame_times(acquisition.frames["timestamp"], acquisition.frames["acquisition_number"], acquisition.packets, clock)
+    labels = frame_labels(acquisition, clock.trials_per_block, clock)
+    np.testing.assert_array_equal(prepared.frame_times, found.times + prepared.clock_offset)
+    for key in ("block", "trial", "iteration"):
+        np.testing.assert_array_equal(prepared.labels[key], labels[key])
+    assert prepared.labels["partly_imaged"] == labels["partly_imaged"]
+    assert prepared.labels["aborted"] == labels["aborted"]
+    ((_, fit),) = found.fits.items()
+    assert prepared.fit.slope == fit.slope and prepared.fit.intercept == fit.intercept
+
+
+def test_a_precomputed_alignment_is_used_as_given(log, tiffs):
+    computed = alignment.align(read_acquisition(tiffs), log)
+    prepared = prepare_session(log, tiffs, file="session.mat", alignment=computed)
+    assert prepared.alignment is computed
+    np.testing.assert_array_equal(prepared.frame_times, prepare_session(log, tiffs, file="session.mat").frame_times)
+
+
+def test_a_precomputed_alignment_for_other_tiffs_is_refused(tmp_path, log, tiffs):
+    folder = tmp_path / "other"
+    folder.mkdir()
+    other = write_acquisition(folder, 790, frames_per_file=395, packets=_frame_packets(log, 790))
+    with pytest.raises(alignment.AlignmentError, match="covers 790 frames"):
+        prepare_session(log, tiffs, file="session.mat", alignment=alignment.align(read_acquisition(other), log))
+
+
+def test_a_precomputed_alignment_rejects_changed_packet_times(log, tiffs, monkeypatch):
+    computed = alignment.align(read_acquisition(tiffs), log)
+    other = read_acquisition(tiffs)
+    other.packets["timestamp"] += 0.0005
+    from tank_lab_to_nwb.imaging import convert as imaging_convert
+
+    monkeypatch.setattr(imaging_convert, "read_acquisition", lambda *args, **kwargs: other)
+    with pytest.raises(alignment.AlignmentError, match="different TIFF timing or log"):
+        prepare_session(log, tiffs, file="session.mat", alignment=computed)
+
+
+def test_a_precomputed_alignment_rejects_changed_log_times(log, tiffs):
+    computed = alignment.align(read_acquisition(tiffs), log)
+    log["block"][0]["trial"][0]["time"] += np.float32(0.0005)
+    with pytest.raises(alignment.AlignmentError, match="different TIFF timing or log"):
+        prepare_session(log, tiffs, file="session.mat", alignment=computed)
+
+
+def _restarted_log():
+    """Two blocks, ViRMEn restarted between them: block 2's elapsed clock starts again near zero, 4.5 s later on the session clock."""
+    blocks = []
+    for start, stamp in ((1.0, (2026, 7, 15, 12, 0, 1.0)), (0.5, (2026, 7, 15, 12, 0, 5.0))):
+        trial = make_trial(start=start, n_frames=250, n_iti=0, duration=None)
+        trial["time"] = (np.arange(250, dtype="float32") * STEP).reshape(-1, 1)
+        trial["duration"] = np.array([[250 * STEP]], dtype="float32")
+        blocks.append(make_block([trial], start=stamp))
+    return make_log(blocks, currentIt=scalar(0))
+
+
+def test_a_virmen_clock_restart_gets_one_fit_per_run(tmp_path):
+    log = _restarted_log()
+    intercepts = {1: INTERCEPT, 2: INTERCEPT + 4.5}  # the restarted run's zero is 4.5 s later on the ScanImage clock
+    packets = {}
+    for block, intercept in intercepts.items():
+        trial = log["block"][block - 1]["trial"][0]
+        for iteration in range(1, 251, 2):
+            elapsed = float(trial["start"].item()) + float(trial["time"][iteration - 1, 0])
+            time = elapsed * (1 - 5e-6) + intercept
+            packets.setdefault(int(time // FRAME_PERIOD) + 1, []).append((time, (block, 1, iteration)))
+    folder = tmp_path / "tiffs"
+    folder.mkdir()
+    tiffs = write_acquisition(folder, 1000, frames_per_file=500, packets=packets)
+    path = tmp_path / "out.nwb"
+    prepared = convert_session(log, tiffs, path, file="session.mat")  # verifies the file
+    assert sorted(prepared.fits) == [1, 2]
+    for run, fit in prepared.fits.items():
+        assert fit.intercept == pytest.approx(intercepts[run], abs=1e-6)
+    assert prepared.clock_offsets[2] - prepared.clock_offsets[1] == pytest.approx(4.5, abs=1e-9)
+    assert set(prepared.frame_run.tolist()) == {1, 2}
+    assert np.all(np.diff(prepared.frame_times) > 0)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["processing/ophys/scanimage_frames/clock_run"][()], prepared.frame_run)
+        table = f["processing/ophys/scanimage_alignment"]
+        keys = set(table["key"].asstr()[()])
+    assert {"fit.runs", "fit.run1.slope", "fit.run2.slope", "fit.run2.clock_offset"} <= keys and "fit.slope" not in keys
+    with pytest.raises(alignment.AlignmentError, match="2 clock fits"):
+        prepared.fit

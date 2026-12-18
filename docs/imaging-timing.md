@@ -1,5 +1,13 @@
 # How imaging frames get onto the behavior clock
 
+> The alignment itself (packet decoding, the clock fit and its quality check, the frame labels) is
+> [`u19_alignment`](https://github.com/BrainCOGS/U19-pipeline-python/tree/master/packages/u19-alignment), shared with the U19
+> pipeline, and its one description is
+> [packages/u19-alignment/docs/alignment.md](https://github.com/BrainCOGS/U19-pipeline-python/blob/master/packages/u19-alignment/docs/alignment.md).
+> This page says what the converter does with it and what lands in the NWB file. `prepare_session(..., alignment=...)` takes an
+> result from `tank_lab_to_nwb.imaging.alignment.align`. The converter checks that the TIFF timing and behavior log
+> match the inputs to that result.
+
 Each ScanImage frame has its own timestamp, on ScanImage's clock. ViRMEn's log has its own elapsed clock (see
 [virmen-timing.md](virmen-timing.md)). The two computers share no clock signal, but ViRMEn tells ScanImage what it's doing.
 
@@ -17,7 +25,7 @@ ScanImage's clock, and the iteration's logged time on the elapsed clock, `trial.
 
 ## The rule
 
-One straight line per acquisition, from elapsed time to ScanImage time:
+One straight line per acquisition and ViRMEn clock run, from elapsed time to ScanImage time:
 
 1. Match every packet to a logged iteration. A packet that isn't in the log stops the conversion: it's probably the wrong log.
 2. Leave out each trial's first iteration. Trial setup runs between logging its time and sending its packet.
@@ -26,8 +34,16 @@ One straight line per acquisition, from elapsed time to ScanImage time:
    milliseconds.
 4. A frame's time is then `(frameTimestamps_sec - intercept) / slope + clock_offset`.
 
-The conversion stops if the clocks differ by over 100 ppm, over 5% of packets are rejected, the 1st or 99th percentile of the
-residuals is beyond 10 ms, there are fewer than 100 packets, or ViRMEn's clock restarted during the session.
+Each fit requires at least 100 matched packets after excluding first iterations. The clocks may differ by at most 100 ppm and
+the fit may reject up to 5% of eligible packets. The 1st and 95th percentiles of residuals across eligible packets, including
+those rejected from the line, must both be within 10 ms of zero. On some rigs ScanImage stamps packets in ~10 ms steps and
+about 1% of packets arrive 10 ms to 1 s late during stalls. The alignment rows `fit.gate_residual_p1_ms` and
+`fit.gate_residual_p95_ms` record the gated values. The `fit.residual_*` rows summarize all matched packets.
+
+If ViRMEn was restarted within one log (a block whose first iteration is earlier than the previous block's last; m73 2023-06-18), each
+clock run gets its own line and its own `clock_offset`. A frame is timed by the run of the latest packet at or before it. Frames
+before the first packet use that packet's run. The rows are
+then `fit.runs` and `fit.run<N>.*`, and `scanimage_frames.clock_run` says which run timed each frame.
 
 The packets stop when ViRMEn stops, and imaging usually runs longer on both ends, so frames outside the packets are extrapolated
 along the same line.
@@ -62,10 +78,12 @@ disagreed by 0.15 to 0.96 s, with the sign changing between days.
 ## Relation to the pipeline
 
 The lab's pipeline, `SyncImagingBehavior` in U19-pipeline-matlab, stores labels rather than a clock: the block, trial and iteration
-of each frame's first packet, repeated across interior frames with no packet, and cleared for the trial missing from the log.
+of each frame's first packet, repeated across interior frames with no packet, and cleared for the trial missing from the log (checked in each contiguous run of a block's frames, as the MATLAB does, and listed as
+`labels.aborted_trials`).
 Since U19-pipeline-matlab#72 it also clears a logged trial that imaging only partly covered: the trial's packets, matched to its
 logged iteration times, place it on the ScanImage clock by their median offset, and unless the acquisition ran from its first to its
-last iteration, give or take one frame period, its frames get 0. The alignment table lists those trials as
+last iteration, give or take one frame period, its frames get 0. The span checked runs from the trial's first labelled frame to
+its last, every frame of it, with or without a packet. The alignment table lists those trials as
 `labels.partly_imaged_trials`; the trials table still holds their behavior.
 `processing/ophys/scanimage_frames` holds these as `behavior_block`, `behavior_trial` and `behavior_iteration`, so its results can be
 compared.
@@ -77,7 +95,8 @@ start and stop times.
 ## What the converter refuses for now
 
 Unsupported saved channel layouts, averaged frames, saved or discarded flyback frames, missing frames or files, and several acquisitions
-in one file. Each stops with an error, because guessing would misplace frames.
+in one file. Each stops with an error, because guessing would misplace frames. A session with several acquisitions is converted
+one acquisition per file, each with its own line.
 
 Nothing in the TIFFs marks the end of an acquisition: `endOfAcquisition` reads 0 on every frame, including the last. So
 `acquisition.completeness` says `complete` only when every requested volume is there. A short last file gets `no gap found`, which fits a
