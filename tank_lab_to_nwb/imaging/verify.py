@@ -4,6 +4,7 @@ The writer reads pixels straight from file offsets using its own header parser. 
 own small parsing, so a bug in one shouldn't hide in the other.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -116,6 +117,23 @@ def _alignment_values(table):
     return dict(zip(table["key"].asstr()[()], table["value"].asstr()[()]))
 
 
+def stored_lines(scanimage):
+    """Per frame, the slope, intercept and offset the scanimage_alignment rows give, read from the file alone."""
+    values = _alignment_values(scanimage["scanimage_alignment"])
+    frames = scanimage["scanimage_frames"]
+    n_frames = frames["timestamp"].shape[0]
+    if "fit.runs" not in values:
+        return tuple(np.full(n_frames, float(values[f"fit.{name}"])) for name in ("slope", "intercept", "clock_offset"))
+    runs = frames["clock_run"][()]
+    lines = tuple(np.full(n_frames, np.nan) for _ in range(3))
+    for run in json.loads(values["fit.runs"]):
+        for line, name in zip(lines, ("slope", "intercept", "clock_offset"), strict=True):
+            line[runs == run] = float(values[f"fit.run{run}.{name}"])
+    if np.isnan(lines[0]).any():
+        raise RoundTripError("frames.clock_run names a run with no fit rows")
+    return lines
+
+
 def check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows=()):
     """Every ScanImage table in processing/ophys against the TIFF headers and the alignment, shared by every view of a session."""
     columns, packets = headers["columns"], headers["packets"]
@@ -128,11 +146,15 @@ def check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows=()
     _equal(frames["behavior_block"][()], prepared.labels["block"], "behavior_block")
     _equal(frames["behavior_trial"][()], prepared.labels["trial"], "behavior_trial")
     _equal(frames["behavior_iteration"][()], prepared.labels["iteration"], "behavior_iteration")
+    if ("clock_run" in frames) != (len(prepared.fits) > 1):
+        raise RoundTripError("frames.clock_run must be present exactly when there are several clock runs")
+    if "clock_run" in frames:
+        _equal(frames["clock_run"][()], prepared.frame_run, "frames.clock_run")
     table = scanimage["scanimage_i2c_packets"]
     _check_packets(table, packets)
     _equal(table["elapsed"][()], prepared.packet_elapsed, "packet elapsed times")
     _equal(table["session_time"][()], prepared.packet_times, "packet session times")
-    _equal(table["used_in_fit"][()], prepared.fit.used, "used_in_fit")
+    _equal(table["used_in_fit"][()], prepared.packet_used, "used_in_fit")
     files = scanimage["scanimage_files"]
     for name in ("file_name", "software", "artist"):
         _equal(files[name].asstr()[()], np.array([file[name] for file in headers["files"]], dtype=object), f"files.{name}")
@@ -240,11 +262,11 @@ def verify_imaging(prepared, nwbfile_path, tiff_paths, max_frames_per_plane=None
         check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows)
 
         # The timestamps again, from the line as the file itself records it.
-        values = _alignment_values(scanimage["scanimage_alignment"])
-        slope, intercept, offset = (float(values[f"fit.{name}"]) for name in ("slope", "intercept", "clock_offset"))
+        slope, intercept, offset = stored_lines(scanimage)
         for field in acquisition.fields:
             stored = file[f"acquisition/TwoPhotonSeries{field.label}/timestamps"][()]
-            expected = (_expected_field_times(field, headers, acquisition) - intercept) / slope + offset
+            at = field.frame_indices
+            expected = (_expected_field_times(field, headers, acquisition) - intercept[at]) / slope[at] + offset[at]
             if max_frames_per_plane is not None:
                 expected = expected[:max_frames_per_plane]
             _equal(stored, expected, f"{field.label} timestamps")
@@ -252,7 +274,8 @@ def verify_imaging(prepared, nwbfile_path, tiff_paths, max_frames_per_plane=None
                 raise RoundTripError(f"{field.label}: timestamps don't always increase")
         for plane in range(acquisition.layout.n_planes):
             if acquisition.layout.flyback_rows.get(plane):
-                expected = (times[acquisition.plane_frames(plane)] - intercept) / slope + offset
+                at = acquisition.plane_frames(plane)
+                expected = (times[at] - intercept[at]) / slope[at] + offset[at]
                 if max_frames_per_plane is not None:
                     expected = expected[:max_frames_per_plane]
                 _equal(file[f"acquisition/FlybackLinesPlane{plane}/timestamps"][()], expected, f"plane {plane} flyback timestamps")

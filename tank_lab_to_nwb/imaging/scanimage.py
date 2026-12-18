@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import tifffile
+from u19_alignment.i2c import decode_i2c_bytes, find_i2c_packets
 
 _FILE_NAME = re.compile(r"^(?P<stem>.*)_(?P<number>\d{5})\.tif$")
 _SPLIT_NAME = re.compile(r"^(?P<stem>.*)_ROI(?P<roi>\d+)_z(?P<depth>\d+)_(?P<number>\d{5})\.tif$")
@@ -25,8 +26,6 @@ _SPLIT_FOLDER_GLOB = "ROI*_z*"
 _SPLIT_ROUNDING_SECONDS = 1e-4
 STACK_SOURCE = "ScanImage TIFFs, as saved"
 SPLIT_SOURCE = "split per-ROI TIFFs, not the original stack"
-_PACKET = re.compile(r"\{([0-9.eE+-]+)\s*,\s*\[([^\]]*)\]\}")
-_PACKET_BYTES = 6  # three little-endian uint16: block, trial, iteration
 _INTEGER_FIELDS = {
     "frameNumbers": "frame_number",
     "acquisitionNumbers": "acquisition_number",
@@ -320,17 +319,12 @@ def _parse_frame_header(text, where):
 
 
 def _parse_packets(text, where):
-    """The (time, block, trial, iteration) of each packet in one frame's I2CData text."""
-    found = _PACKET.findall(text)
-    if len(found) != text.count("["):
-        raise ScanImageError(f"{where}: can't read I2CData {text!r}")
-    packets = []
-    for time, data in found:
-        raw = bytes(int(byte) for byte in re.split(r"[\s,]+", data.strip()) if byte)
-        if len(raw) != _PACKET_BYTES:
-            raise ScanImageError(f"{where}: an I2C packet has {len(raw)} bytes, expected {_PACKET_BYTES}: {text!r}")
-        packets.append((float(time), *np.frombuffer(raw, dtype="<u2").tolist()))
-    return packets
+    """The (time, block, trial, iteration) of each packet in one frame's I2CData text, decoded strictly by u19_alignment.i2c."""
+    try:
+        found = find_i2c_packets(f"I2CData = {text}", strict=True)
+        return [(float(time), *decode_i2c_bytes(data, strict=True).tolist()) for time, data in found]
+    except ValueError as error:
+        raise ScanImageError(f"{where}: {error}: {text!r}") from None
 
 
 def _read_file(path, need_metadata=True):

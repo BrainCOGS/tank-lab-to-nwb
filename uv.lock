@@ -3255,6 +3255,7 @@ dependencies = [
     { name = "scipy" },
     { name = "spikeinterface" },
     { name = "tifffile" },
+    { name = "u19-alignment", extra = ["tiff"] },
 ]
 
 [package.dev-dependencies]
@@ -3284,6 +3285,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "spikeinterface", specifier = ">=0.102.1" },
     { name = "tifffile" },
+    { name = "u19-alignment", extras = ["tiff"], git = "https://github.com/BrainCOGS/U19-pipeline-python?subdirectory=packages%2Fu19-alignment&rev=091611095a7d75b032fce3ec6008556c507cb7d1" },
 ]
 
 [package.metadata.requires-dev]
@@ -3473,6 +3475,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/43/0f/fa4723f22942480be4ca9527bbde8d43f6c3f2fe8412f00e7f5f6746bc8b/tzdata-2025.1.tar.gz", hash = "sha256:24894909e88cdb28bd1636c6887801df64cb485bd593f2fd83ef29075a81d694", size = 194950, upload-time = "2025-01-21T19:49:38.686Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0f/dd/84f10e23edd882c6f968c21c2434fe67bd4a528967067515feca9e611e5e/tzdata-2025.1-py2.py3-none-any.whl", hash = "sha256:7e127113816800496f027041c570f50bcd464a020098a3b6b199517772303639", size = 346762, upload-time = "2025-01-21T19:49:37.187Z" },
+]
+
+[[package]]
+name = "u19-alignment"
+version = "0.1.0"
+source = { git = "https://github.com/BrainCOGS/U19-pipeline-python?subdirectory=packages%2Fu19-alignment&rev=091611095a7d75b032fce3ec6008556c507cb7d1#091611095a7d75b032fce3ec6008556c507cb7d1" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.optional-dependencies]
+tiff = [
+    { name = "tifffile" },
 ]
 
 [[package]]

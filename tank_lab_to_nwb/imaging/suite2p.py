@@ -840,7 +840,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
     from ..virmen.verify import verify_round_trip, _check_series
     from .verify import (
         RoundTripError,
-        _alignment_values,
+        stored_lines,
         _expected_field_times,
         _read_headers,
         check_gating_trace,
@@ -866,8 +866,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
         scan = f["processing/ophys"]
         check_scanimage_tables(scan, prepared, headers, _companion_rows(companion))
         check_gating_trace(f, prepared, headers)
-        values = _alignment_values(scan["scanimage_alignment"])
-        slope, intercept, offset = [float(values[f"fit.{k}"]) for k in ("slope", "intercept", "clock_offset")]
+        slope, intercept, offset = stored_lines(scan)
         session_times = (times - intercept) / slope + offset
         equal(scan["scanimage_frames/session_time"][()], session_times, "session times")
         if mapping is not None and json.loads(f["scratch/suite2p_frame_mapping"].asstr()[()]) != mapping:
@@ -887,7 +886,8 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
         equal(fields["roi"][()], [p.field.number for p in planes], "suite2p_fields roi")
         for plane_index, plane in enumerate(planes):
             field, folder, suffix = plane.field, plane.folder, plane.suffix
-            field_times = (_expected_field_times(field, headers, prepared.acquisition) - intercept) / slope + offset
+            at = field.frame_indices
+            field_times = (_expected_field_times(field, headers, prepared.acquisition) - intercept[at]) / slope[at] + offset[at]
             if is_mat:
                 meta = mat_planes[plane_index]
                 stat, cells = meta["stat"], None
