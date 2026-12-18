@@ -13,6 +13,7 @@ Never read here: `temp_wh.dat`, `pc_features.npy`, `_phy_spikes_subset.waveforms
 
 import ast
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -107,16 +108,90 @@ def check_folder(folder):
         raise SortingError(f"{folder}: not a Kilosort/phy folder this converter can read; missing {', '.join(missing)}.{hint}")
 
 
-def find_sorter_folders(job_folder):
-    """The sorter output folders of a job folder: `kilosort_output`, `kilosort<N>_output`, or any `<method>_output` with phy files.
+def _sorter_candidates(folder):
+    return [path for path in sorted(folder.iterdir()) if path.is_dir() and (path / "spike_times.npy").is_file()]
 
-    U19's `_find_kilosort_output` globs only `kilosort*_output`, so it misses a SpikeInterface sorter that isn't Kilosort.
-    """
+
+def find_sorter_folders(job_folder):
+    """Find immediate sorter output folders by their spike file."""
     job_folder = Path(job_folder)
-    found = [path for path in sorted(job_folder.glob("*_output")) if path.is_dir() and (path / "spike_times.npy").is_file()]
+    found = _sorter_candidates(job_folder) if job_folder.is_dir() else []
     if not found:
-        raise SortingError(f"{job_folder}: no *_output folder with spike_times.npy")
+        raise SortingError(f"{job_folder}: no sorter folder with spike_times.npy")
     return found
+
+
+BOMBCELL_LABEL_FILE = "cluster_bc_unitType.tsv"
+BOMBCELL_METRICS = ("templates._bc_qMetrics.csv", "templates._bc_qMetrics.parquet")
+
+
+def _bombcell_folder(sorter, explicit):
+    if explicit is not None:
+        path = Path(explicit)
+        if not any((path / name).is_file() for name in (BOMBCELL_LABEL_FILE, *BOMBCELL_METRICS)):
+            raise SortingError(f"{path}: no Bombcell labels or quality metrics table")
+        return path
+
+    candidates = sorted(
+        {
+            path
+            for path in (sorter, *sorter.parent.glob("bombcell*"))
+            if any((path / name).is_file() for name in BOMBCELL_METRICS)
+            or (path != sorter and (path / BOMBCELL_LABEL_FILE).is_file())
+        }
+    )
+    if len(candidates) > 1 or (candidates and candidates[0] != sorter and len(_sorter_candidates(sorter.parent)) > 1):
+        choices = ", ".join(str(path) for path in candidates)
+        raise SortingError(
+            f"{sorter}: ambiguous Bombcell folder ({choices}); choose an explicit path with bombcell_folders or --bombcell"
+        )
+    return candidates[0] if candidates else sorter
+
+
+def _bombcell_columns(sorter, explicit, unit_ids, files, notes):
+    folder = _bombcell_folder(sorter, explicit)
+    columns = []
+    label_folder = folder if (folder / BOMBCELL_LABEL_FILE).is_file() else sorter
+    labels = _cluster_table(label_folder, BOMBCELL_LABEL_FILE, "bc_unitType")
+    if labels is not None:
+        bad = set(labels.dropna()) - {"GOOD", "MUA", "NOISE", "NON-SOMA"}
+        if bad:
+            raise SortingError(f"{label_folder / BOMBCELL_LABEL_FILE}: unexpected Bombcell labels {sorted(bad)}")
+        columns.append(
+            Column(
+                "bombcell_label",
+                "Bombcell unit type (cluster_bc_unitType.tsv): GOOD, MUA, NOISE or NON-SOMA. Empty without a label.",
+                labels.reindex(unit_ids).fillna("").to_numpy(dtype=str),
+            )
+        )
+        files[os.path.relpath(label_folder / BOMBCELL_LABEL_FILE, sorter.parent)] = f"{len(labels)} rows"
+
+    path = next((folder / name for name in BOMBCELL_METRICS if (folder / name).is_file()), None)
+    if path is None:
+        return columns
+    table = pd.read_csv(path) if path.suffix == ".csv" else pd.read_parquet(path)
+    if "phy_clusterID" not in table:
+        raise SortingError(f"{path}: expected a phy_clusterID column")
+    if table["phy_clusterID"].isna().any() or table["phy_clusterID"].duplicated().any():
+        raise SortingError(f"{path}: missing or duplicate phy_clusterID values")
+    table = table.set_index("phy_clusterID")
+    if not table.index.intersection(unit_ids).size and len(unit_ids):
+        raise SortingError(f"{path}: none of its phy_clusterID values are clusters of {sorter}")
+    if set(table.index) != set(unit_ids):
+        notes.append(f"{path.name}: rows matched by phy_clusterID; clusters without a metrics row get NaN")
+    files[os.path.relpath(path, sorter.parent)] = f"{len(table)} rows"
+    table = table.reindex(unit_ids)
+    for name, values in table.items():
+        if name.startswith("Unnamed:"):
+            continue  # CSV export of the pandas row index
+        columns.append(
+            Column(
+                f"bombcell_{name}",
+                f"Bombcell quality metric {name} from templates._bc_qMetrics, matched by phy_clusterID. NaN if unavailable.",
+                values.to_numpy(dtype="float64", na_value=np.nan),
+            )
+        )
+    return columns
 
 
 _KS_VERSION = re.compile(r"Kilosort version (\S+)")
@@ -303,8 +378,8 @@ def split_trains(spike_times, spike_clusters, order=None):
     return unit_ids.astype(np.int64), np.split(by_cluster, starts[1:]), order, starts
 
 
-def read_sorting(folder):
-    """Read one sorter output folder. Raises SortingError naming the folder and the problem."""
+def read_sorting(folder, bombcell_folder=None):
+    """Read one sorter output folder with optional explicit Bombcell output."""
     folder = Path(folder)
     check_folder(folder)
     sorter, version, evidence, sorted_input = identify_sorter(folder)
@@ -326,6 +401,9 @@ def read_sorting(folder):
     columns, files, notes = [], {}, []
     for name, (source, column, description) in KILOSORT_TABLES.items():
         table = _cluster_table(folder, name, source)
+        if source == "KSLabel" and table is None and _ks_label_group(folder):
+            name = "cluster_group.tsv"
+            table = _cluster_table(folder, name, source)
         if table is None:
             continue
         missing = [int(u) for u in unit_ids if int(u) not in table.index]
@@ -342,9 +420,10 @@ def read_sorting(folder):
         files[name] = f"{len(table)} rows"
     curated = _curation(folder, unit_ids, np.array([train.size for train in trains]), files, notes)
     columns.extend(curated)
-    quality = _quality(columns)
+    quality = _quality(columns, unit_ids.size)
     columns.insert(0, quality)
     columns.extend(_metrics(folder, unit_ids, files, notes))
+    columns.extend(_bombcell_columns(folder, bombcell_folder, unit_ids, files, notes))
     peak = _peak_channels(folder, unit_ids, spike_templates, order, starts)
     del order, spike_templates
     return SortedProbe(
@@ -368,11 +447,18 @@ def read_sorting(folder):
     )
 
 
+def _ks_label_group(folder):
+    path = folder / "cluster_group.tsv"
+    if not path.is_file():
+        return False
+    headers = pd.read_csv(path, sep="\t", nrows=0).columns
+    return "KSLabel" in headers and "group" not in headers
+
+
 def _curation(folder, unit_ids, spike_counts, files, notes):
     """phy's curated label, from cluster_group.tsv, and cluster_info.tsv's columns, if they belong to this sorting."""
     columns = []
-    group_path = folder / "cluster_group.tsv"
-    if group_path.is_file() and "group" not in pd.read_csv(group_path, sep="\t", nrows=0).columns and "KSLabel" in pd.read_csv(group_path, sep="\t", nrows=0).columns:
+    if _ks_label_group(folder):
         # Kilosort writes cluster_group.tsv as a copy of its KSLabel, under that header; phy renames it to group on save.
         notes.append("cluster_group.tsv is Kilosort's own copy of KSLabel (its header is KSLabel), so it holds no curation")
         files["cluster_group.tsv"] = "Kilosort's KSLabel copy, not curation"
@@ -410,12 +496,11 @@ def _curation(folder, unit_ids, spike_counts, files, notes):
     return columns
 
 
-def _quality(columns):
+def _quality(columns, n):
     """One label per unit: the curated group where there is one, else Kilosort's label."""
     by_name = {column.name: column.data for column in columns}
     ks = by_name.get("ks_label")
     curated = by_name.get("curated_group")
-    n = len(ks if ks is not None else curated if curated is not None else [])
     quality = np.full(n, "", dtype=object)
     if ks is not None:
         quality[:] = ks

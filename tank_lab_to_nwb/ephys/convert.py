@@ -147,7 +147,7 @@ def probe_spike_times(folder, to_seconds):
     return to_seconds(spike_times[order].astype(np.int64))
 
 
-def prepare_units(nwbfile, sync, sorter_folders):
+def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
     """Read each probe's sorting, add its electrodes, and put its spikes on the file's clock. `sorter_folders` maps probe name to folder."""
     prepared = []
     iterations = np.concatenate(sync.iteration_seconds)
@@ -155,7 +155,7 @@ def prepare_units(nwbfile, sync, sorter_folders):
         if name not in sync.probe_streams:
             raise KeyError(f"{folder}: sorted probe {name} has no raw AP file in the session folder")
         stream = sync.probe_streams[name]
-        sorted_probe = read_sorting(folder)
+        sorted_probe = read_sorting(folder, (bombcell_folders or {}).get(name))
         how = check_sample_origin(sorted_probe, stream)
         electrodes = add_probe_electrodes(nwbfile, stream.bin_path, location=LOCATION)
         channels, channel_source, difference, offset = raw_channels(electrodes, sorted_probe.channel_map, sorted_probe.channel_positions)
@@ -361,7 +361,7 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         module.add(_rows_table(f"sorting_{probe.name}", f"What sorted {probe.name}, from which input, and which files were read.", sorting_rows(probe, how)))
 
 
-def build_ephys_nwbfile(sync, sorter_folders, metadata=None):
+def build_ephys_nwbfile(sync, sorter_folders, metadata=None, *, bombcell_folders=None):
     """The NWB file for behavior with sorted units, ready to write."""
     placeholder = {
         **PLACEHOLDER_METADATA,
@@ -370,14 +370,14 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None):
         "session_description": f"ViRMEn behavior of {sync.session.lab_meta.get('experiment_name', 'an unnamed experiment')} with spike-sorted Neuropixels units, both on the ephys recording's clock.",
     }
     nwbfile = build_nwbfile(sync.session, {**placeholder, **(metadata or {})})
-    prepared = prepare_units(nwbfile, sync, sorter_folders)
+    prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders)
     add_units(nwbfile, prepared)
     _add_ecephys_tables(nwbfile, sync, prepared)
     return nwbfile, prepared
 
 
-def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None):
-    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata)
+def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, *, bombcell_folders=None):
+    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, bombcell_folders=bombcell_folders)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(nwbfile)
     return prepared
