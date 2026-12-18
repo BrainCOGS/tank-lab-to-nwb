@@ -157,12 +157,19 @@ def _mat_source(roots):
     return mats[0].resolve() if mats else None
 
 
+def _tiff_basenames(db):
+    # Suite2p on Windows can record paths with either kind of slash.
+    return [PureWindowsPath(name).name for name in db.get("file_list", [])]
+
+
 def resolve_suite2p_source(roots, tiffs):
-    """Prefer the standard, complete per-plane folder adjacent to a Mark acquisition."""
+    """Prefer a complete adjacent Suite2p folder that processed the given TIFFs in order."""
     mat = _mat_source(roots)
     if mat is None:
         return roots
-    parents = {Path(tiff).resolve().parent for tiff in tiffs}
+    tiffs = list(map(Path, tiffs))
+    parents = {tiff.resolve().parent for tiff in tiffs}
+    names = sorted(tiff.name for tiff in tiffs)
     if len(parents) == 1:
         parent = parents.pop()
         for candidate in (parent / "suite2pout" / "suite2p", parent / "suite2p"):
@@ -174,9 +181,13 @@ def resolve_suite2p_source(roots, tiffs):
             required = ("F", "Fneu", "spks", "stat", "iscell")
             if not all((folder / f"{key}.npy").is_file() for folder in folders.values() for key in required):
                 continue
-            first = read_plane(folders[0])["db"]
+            try:
+                dbs = [read_plane(folder)["db"] for folder in folders.values()]
+            except (OSError, ValueError, KeyError):
+                continue
+            first = dbs[0]
             expected = int(first["nplanes"]) * int(first.get("nrois") or 1)
-            if set(folders) == set(range(expected)):
+            if set(folders) == set(range(expected)) and all(_tiff_basenames(db) == names for db in dbs):
                 return candidate
     return mat
 
@@ -232,8 +243,7 @@ def _split_names(names):
 
 def _field_for(where, number, db, acquisition):
     """The field a plane folder holds, and whether Suite2p read split copies of the given stack. Refuses anything ambiguous."""
-    # A run on a Windows rig records paths with backslashes, sometimes after a forward-slash share; take the name either way.
-    names = [PureWindowsPath(name).name for name in db.get("file_list", [])]
+    names = _tiff_basenames(db)
     try:
         split = _split_names(names)
     except ValueError as error:

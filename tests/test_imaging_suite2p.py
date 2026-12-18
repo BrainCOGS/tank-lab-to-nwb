@@ -800,3 +800,6 @@ def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch, pad
     assert resolve_suite2p_source(mat, tiffs) == preferred
     (run / "plane1/iscell.npy").unlink()
     assert resolve_suite2p_source(mat, tiffs) == mat
+    np.save(run / "plane1/iscell.npy", np.array([[1, 0.95]]))
+    _change_db(run, file_list=[str(path) for path in reversed(tiffs)])
+    assert resolve_suite2p_source(mat, tiffs) == mat
