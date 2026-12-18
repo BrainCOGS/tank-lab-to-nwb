@@ -55,12 +55,11 @@ METHOD = (
     "earlier than the previous block's last starts a new run, because ViRMEn was restarted)."
 )
 QC = (
-    f"A line is accepted only if the clocks differ in rate by at most {MAX_RATE_DIFFERENCE_PPM:g} ppm, at most "
-    f"{MAX_REJECTED_FRACTION:.0%} of the fitted packets are rejected, at least {MIN_PACKETS} packets match, and the "
-    f"{RESIDUAL_PERCENTILES[0]}st and {RESIDUAL_PERCENTILES[1]}th percentiles of the fitted packets' residuals (each trial's "
-    f"first iteration left out) are within {MAX_RESIDUAL_SECONDS * 1e3:g} ms of it. Otherwise nothing is written. The 95th, "
-    "not the 99th: ScanImage stamps packets in ~10 ms steps on some rigs, and about 1 % of packets arrive 10 ms to 1 s late "
-    "during stalls, so the 99th measures the stalls, not the line. Packets are never early."
+    f"A line is accepted only if the clocks differ in rate by at most {MAX_RATE_DIFFERENCE_PPM:g} ppm and at least "
+    f"{MIN_PACKETS} matched packets are eligible after excluding each trial's first iteration. At most "
+    f"{MAX_REJECTED_FRACTION:.0%} of eligible packets may be rejected. The {RESIDUAL_PERCENTILES[0]}st and "
+    f"{RESIDUAL_PERCENTILES[1]}th percentiles of residuals across eligible packets, including packets rejected from the line, "
+    f"must both be within {MAX_RESIDUAL_SECONDS * 1e3:g} ms of zero."
 )
 SEND_LATENCY = (
     "A constant, not corrected: the fit can't see the delay between the logged iteration time and the packet's arrival, so frame times run early by "
@@ -120,7 +119,7 @@ def align(acquisition, log):
 
 
 def gate_residuals_ms(fit, times, elapsed, iterations):
-    """The residual percentiles the quality check gates on: over the fitted packets, each trial's first iteration left out."""
+    """The residual percentiles the quality check gates on: over eligible packets, including those rejected from the fit."""
     residual = np.asarray(times) - (fit.slope * np.asarray(elapsed) + fit.intercept)
     low, high = np.percentile(residual[np.asarray(iterations) > 1], RESIDUAL_PERCENTILES) * 1e3
     return float(low), float(high)
@@ -247,7 +246,7 @@ def _fit_rows(prepared):
     """The rows of each clock fit: under fit. when there's one, under fit.run<N>. per ViRMEn clock run when there are several."""
     packets = prepared.acquisition.packets
     several = len(prepared.fits) > 1
-    rows = [("fit.runs", json.dumps(sorted(prepared.fits)), "ViRMEn clock runs this acquisition's packets reach, each fit separately because ViRMEn's elapsed clock restarted. A frame is timed by the run of the latest packet at or before it (scanimage_frames.clock_run).")] if several else []
+    rows = [("fit.runs", json.dumps(sorted(prepared.fits)), "ViRMEn clock runs this acquisition's packets reach, each fit separately because ViRMEn's elapsed clock restarted. A frame uses the run of the latest packet at or before it. Frames before the first packet use that packet's run (scanimage_frames.clock_run).")] if several else []
     for run, fit in prepared.fits.items():
         these = prepared.packet_run == run
         low, high = gate_residuals_ms(fit, packets["timestamp"][these], prepared.packet_elapsed[these], packets["iteration"][these])
@@ -260,8 +259,8 @@ def _fit_rows(prepared):
             (key + "n_packets", str(fit.n_packets), "Packets matched to logged iterations." + which),
             (key + "n_first_iteration", str(fit.n_first_iteration), "Packets from a trial's first iteration, which aren't fit because they're always sent late."),
             (key + "n_rejected", str(fit.n_rejected), "Packets rejected from the fit as off the line."),
-            (key + "gate_residual_p1_ms", repr(low), "1st percentile of the fitted packets' residuals (each trial's first iteration left out), which the quality check gates on."),
-            (key + "gate_residual_p95_ms", repr(high), "95th percentile of the fitted packets' residuals (each trial's first iteration left out), which the quality check gates on."),
+            (key + "gate_residual_p1_ms", repr(low), "1st percentile of residuals across eligible packets, including rejected packets. A trial's first iteration is ineligible."),
+            (key + "gate_residual_p95_ms", repr(high), "95th percentile of residuals across eligible packets, including rejected packets. A trial's first iteration is ineligible."),
             (key + "residual_min_ms", repr(fit.residual_ms["min"]), "Lowest packet residual, over all packets."),
             (key + "residual_p1_ms", repr(fit.residual_ms["p1"]), "1st percentile of packet residuals, over all packets."),
             (key + "residual_p50_ms", repr(fit.residual_ms["p50"]), "Median packet residual, over all packets."),

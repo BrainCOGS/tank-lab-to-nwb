@@ -34,14 +34,15 @@ One straight line per acquisition and ViRMEn clock run, from elapsed time to Sca
    milliseconds.
 4. A frame's time is then `(frameTimestamps_sec - intercept) / slope + clock_offset`.
 
-The conversion stops if the clocks differ by over 100 ppm, over 5% of the fitted packets are rejected, the 1st or 95th percentile of
-the fitted packets' residuals (each trial's first iteration left out) is beyond 10 ms, or there are fewer than 100 packets. The 95th,
-not the 99th: on some rigs ScanImage stamps packets in ~10 ms steps and about 1 % of packets arrive 10 ms to 1 s late in stalls, so
-the 99th measured the stalls (it failed 31 of Mark Ioffe's 40 sessions whose lines fit to 4-9 ppm). The alignment rows record both:
-`fit.gate_residual_p1_ms` / `fit.gate_residual_p95_ms` (what was gated) and `fit.residual_*` (over all packets).
+Each fit requires at least 100 matched packets after excluding first iterations. The clocks may differ by at most 100 ppm and
+the fit may reject up to 5% of eligible packets. The 1st and 95th percentiles of residuals across eligible packets, including
+those rejected from the line, must both be within 10 ms of zero. On some rigs ScanImage stamps packets in ~10 ms steps and
+about 1% of packets arrive 10 ms to 1 s late during stalls. The alignment rows `fit.gate_residual_p1_ms` and
+`fit.gate_residual_p95_ms` record the gated values. The `fit.residual_*` rows summarize all matched packets.
 
 If ViRMEn was restarted within one log (a block whose first iteration is earlier than the previous block's last; m73 2023-06-18), each
-clock run gets its own line and its own `clock_offset`. A frame is timed by the run of the latest packet at or before it. The rows are
+clock run gets its own line and its own `clock_offset`. A frame is timed by the run of the latest packet at or before it. Frames
+before the first packet use that packet's run. The rows are
 then `fit.runs` and `fit.run<N>.*`, and `scanimage_frames.clock_run` says which run timed each frame.
 
 The packets stop when ViRMEn stops, and imaging usually runs longer on both ends, so frames outside the packets are extrapolated

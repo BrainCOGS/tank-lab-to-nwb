@@ -564,6 +564,16 @@ def test_readback_checks_frame_table_times_against_the_stored_fit(tmp_path, log,
         verify_imaging(prepared, path, tiffs, max_frames_per_plane=2)
 
 
+def test_report_describes_the_actual_fit_quality_gate(written):
+    prepared, path, *_ = written
+    rows = _alignment(path)
+    assert "at least 100 matched packets are eligible" in rows["fit.quality_check"]
+    assert "including packets rejected from the line" in rows["fit.quality_check"]
+    assert "each contiguous run of a block" in dict(
+        (key, meaning) for key, _, meaning in alignment.alignment_rows(prepared)
+    )["labels.aborted_trials"]
+
+
 def test_more_alignment_rows_can_be_added_and_are_verified(tmp_path, log, tiffs):
     path = tmp_path / "out.nwb"
     prepared = prepare_session(log, tiffs, file="session.mat")
