@@ -6,8 +6,10 @@ Usage: python -m tank_lab_to_nwb.ephys.convert_session <log.mat> <raw run folder
 --units-only writes the units of a sorting nothing ties to a recording or to behavior, on the sorted binary's own clock,
 and says so in the file (units_only.py). It's only done when asked for; the session converter never falls back to it.
 
-A sorter folder is the one holding spike_times.npy (`kilosort_output`, `kilosort4_output`, ...); a job folder holding
-exactly one such folder is accepted too. Only the raw folder's sync file and short windows of each AP file's SY channel
+A sorter folder holds spike_times.npy (e.g. `kilosort4_jf_rerun`). A job folder with one such child is also accepted.
+Bombcell labels can be exported alongside the sorter files. The quality metrics table can be there or in a sibling
+`bombcell*` folder. Use --bombcell imec<N>=<folder> to select a specific Bombcell output for either conversion mode.
+Only the raw folder's sync file and short windows of each AP file's SY channel
 are read, never the AP samples. Behavior and spikes go on the recording's clock by the lab's rule; --probe-clock and
 --iteration-time choose the two departures from it (docs/ephys-timing.md). The NWB file goes in <output> with a report beside it.
 
@@ -62,8 +64,21 @@ def resolve_sorter_folder(path):
     return found[0]
 
 
-def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata=None, name=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-            dandiset=None):
+def convert(
+    log,
+    raw_folder,
+    output,
+    sorter_folders,
+    session_date=None,
+    metadata=None,
+    name=None,
+    probe_clock=PROBE_CLOCK,
+    iteration_time=ITERATION_TIME,
+    allow_virmen_borrowed=False,
+    dandiset=None,
+    *,
+    bombcell_folders=None,
+):
     """Convert, verify and report, and return the path of the file. See docs/ephys-timing.md for the two clock choices.
 
     The file is `<output>/<name or the log's stem>_units.nwb`. With `dandiset`, the file is also named under that
@@ -73,11 +88,36 @@ def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{name or Path(log).stem}_units.nwb"
-    return convert_to_file(log, raw_folder, path, sorter_folders, session_date=session_date, metadata=metadata, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed, dandiset=dandiset)
+    return convert_to_file(
+        log,
+        raw_folder,
+        path,
+        sorter_folders,
+        session_date=session_date,
+        metadata=metadata,
+        probe_clock=probe_clock,
+        iteration_time=iteration_time,
+        allow_virmen_borrowed=allow_virmen_borrowed,
+        dandiset=dandiset,
+        bombcell_folders=bombcell_folders,
+    )
 
 
-def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, metadata=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-                    dandiset=None, sync_timestamps=None):
+def convert_to_file(
+    log,
+    raw_folder,
+    path,
+    sorter_folders,
+    session_date=None,
+    metadata=None,
+    probe_clock=PROBE_CLOCK,
+    iteration_time=ITERATION_TIME,
+    allow_virmen_borrowed=False,
+    dandiset=None,
+    sync_timestamps=None,
+    *,
+    bombcell_folders=None,
+):
     """What `convert` does, writing exactly `path` (its folder must exist), with the report beside it as `<stem>.report.json`.
 
     `sync_timestamps`, per-iteration times computed elsewhere (such as the DB's), are checked against the iteration
@@ -88,7 +128,7 @@ def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, me
     sorter_folders = {probe: resolve_sorter_folder(folder) for probe, folder in sorter_folders.items()}
     sync = build_session_sync(raw_folder, Path(log), probes=sorted(sorter_folders), session_date=session_date, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed)
     agreement = None if sync_timestamps is None else check_sync_timestamps(sync, sync_timestamps)
-    prepared = write_ephys_nwbfile(sync, sorter_folders, path, metadata)
+    prepared = write_ephys_nwbfile(sync, sorter_folders, path, metadata, bombcell_folders=bombcell_folders)
     checked = verify_ephys(sync, prepared, path)
     report = conversion_report(sync, prepared)
     if agreement is not None:
@@ -125,13 +165,17 @@ def check_sync_timestamps(sync, given):
     return dict(agrees=True, iterations=int(given.size), max_difference_seconds=float(difference.max(initial=0.0)), max_difference_samples=samples, tolerance_samples=1.0, compared_before_shift_seconds=float(sync.clock.shift))
 
 
-def convert_units_only(output, sorter_folders, subject_id, session_id, binaries=None, metadata=None, name=None):
+def convert_units_only(
+    output, sorter_folders, subject_id, session_id, binaries=None, metadata=None, name=None, *, bombcell_folders=None
+):
     """Write units alone, on the sorted binary's own clock, verify them, and return the path. See units_only.py."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     sorter_folders = {probe: resolve_sorter_folder(folder) for probe, folder in sorter_folders.items()}
     path = output / f"{name or session_id}_unitsonly.nwb"
-    units, checked = write_units_only(sorter_folders, path, subject_id, session_id, binaries, metadata)
+    units, checked = write_units_only(
+        sorter_folders, path, subject_id, session_id, binaries, metadata, bombcell_folders=bombcell_folders
+    )
     report = dict(units_only=True, clock=CLOCK, tied_to=TIED_TO, verified=checked, probes={probe.name: dict(sorter=probe.sorted.sorter, version=probe.sorted.sorter_version, evidence=probe.sorted.sorter_evidence, units=int(probe.sorted.unit_ids.size), spikes=int(probe.counts.sum()), files=probe.sorted.files, notes=probe.sorted.notes, ignored=probe.sorted.ignored, sample_origin_check=how) for probe, how in units})
     path.with_suffix(".report.json").write_text(json.dumps(report, indent=1, default=str))
     return path
@@ -153,8 +197,25 @@ def main_units_only(argv):
     parser.add_argument("--session-id", required=True, help="Session id for the file.")
     parser.add_argument("--binary", type=_probe_folder, action="append", default=[], help="imec<N>=<ap.bin the sorter read>, when its files don't name one that exists.")
     parser.add_argument("--name", help="Stem of the output file; default the session id.")
+    parser.add_argument(
+        "--bombcell",
+        type=_probe_folder,
+        action="append",
+        default=[],
+        help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.",
+    )
     arguments = parser.parse_args(argv)
-    print(convert_units_only(arguments.output, dict(arguments.sorted), arguments.subject, arguments.session_id, binaries=dict(arguments.binary), name=arguments.name))
+    print(
+        convert_units_only(
+            arguments.output,
+            dict(arguments.sorted),
+            arguments.subject,
+            arguments.session_id,
+            binaries=dict(arguments.binary),
+            name=arguments.name,
+            bombcell_folders=dict(arguments.bombcell),
+        )
+    )
 
 
 def main():
@@ -173,8 +234,29 @@ def main():
     parser.add_argument("--iteration-time", choices=ITERATION_TIMES, default=ITERATION_TIME, help=f"Iteration times: pipeline_index (the lab's rule) or edge (the line's edge). Default {ITERATION_TIME}.")
     parser.add_argument("--allow-virmen-borrowed", action="store_true", help="Convert a session whose pulse matching failed, with the pipeline's ViRMEn-borrowed vectors (lower accuracy; the file says so).")
     parser.add_argument("--dandiset", type=Path, help="Also name the file for DANDI under this folder and run dandi validate on it; a file dandi rejects is an error.")
+    parser.add_argument(
+        "--bombcell",
+        type=_probe_folder,
+        action="append",
+        default=[],
+        help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.",
+    )
     arguments = parser.parse_args()
-    print(convert(arguments.log, arguments.raw_folder, arguments.output, dict(arguments.sorted), session_date=arguments.date, name=arguments.name, probe_clock=arguments.probe_clock, iteration_time=arguments.iteration_time, allow_virmen_borrowed=arguments.allow_virmen_borrowed, dandiset=arguments.dandiset))
+    print(
+        convert(
+            arguments.log,
+            arguments.raw_folder,
+            arguments.output,
+            dict(arguments.sorted),
+            session_date=arguments.date,
+            name=arguments.name,
+            probe_clock=arguments.probe_clock,
+            iteration_time=arguments.iteration_time,
+            allow_virmen_borrowed=arguments.allow_virmen_borrowed,
+            dandiset=arguments.dandiset,
+            bombcell_folders=dict(arguments.bombcell),
+        )
+    )
 
 
 if __name__ == "__main__":

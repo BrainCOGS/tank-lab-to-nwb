@@ -183,3 +183,44 @@ def test_a_log_with_more_trials_than_pulses_is_named(session):
     log = _log(session["schedule"] + iteration_schedule(n_trials=2, seed=9))
     with pytest.raises(SessionSyncError, match="5 trial pulses and the log 7 saved trials"):
         build_session_sync(session["raw"], log, file="log.mat")
+
+
+def test_two_probes_use_their_own_sync_maps(session, monkeypatch):
+    import tank_lab_to_nwb.ephys.convert_session as cs
+
+    rate = IMEC_RATE + 15
+    offset = 0.14
+    n_samples = int(session["n_ap"] * rate / IMEC_RATE)
+    seconds = offset + np.arange(n_samples) / rate
+    sy = (((seconds - 0.3) % 1.0) < 0.5).astype(np.int16) << 6
+    imec_files(session["raw"], 1, n_samples=n_samples, sync=sy, first_sample=int(offset * rate), rate=rate)
+    sorter, trains, ids = phy_folder(session["tmp"] / "imec1" / "kilosort4_jf_rerun", n_samples=n_samples - 10)
+    np.save(sorter / "channel_positions.npy", np.load(session["sorter"] / "channel_positions.npy"))
+    bombcell = session["tmp"] / "selected_metrics"
+    bombcell.mkdir()
+    (bombcell / "cluster_bc_unitType.tsv").write_text(f"cluster_id\tbc_unitType\n{ids[0]}\tNON-SOMA\n")
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", probes=["imec0", "imec1"])
+    monkeypatch.setattr(cs, "build_session_sync", lambda *args, **kwargs: sync)
+    path = convert(
+        session["tmp"] / "log.mat",
+        session["raw"],
+        session["tmp"] / "out",
+        {"imec0": session["sorter"], "imec1": sorter.parent},
+        bombcell_folders={"imec1": bombcell},
+    )
+    with NWBHDF5IO(str(path), "r", load_namespaces=True) as io:
+        units = io.read().units.to_dataframe()
+        assert units.index.is_unique
+        for probe, expected_trains in (("imec0", session["trains"]), ("imec1", trains)):
+            rows = units[units["probe"] == probe]
+            assert list(rows["cluster_id"]) == list(expected_trains)
+            for row in rows.itertuples():
+                assert row.electrode_group.name == f"Neuropixels{probe.capitalize()}"
+                np.testing.assert_array_equal(
+                    row.spike_times, sync.clock.probe_samples_to_session(probe, expected_trains[row.cluster_id])
+                )
+        np.testing.assert_allclose(
+            units[units["probe"] == "imec1"].iloc[0].spike_times, trains[ids[0]] / rate + offset, atol=0.0004
+        )
+        assert set(units[units["probe"] == "imec0"]["bombcell_label"]) == {""}
+        assert units[units["probe"] == "imec1"].iloc[0]["bombcell_label"] == "NON-SOMA"
