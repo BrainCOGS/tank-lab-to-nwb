@@ -21,6 +21,9 @@ def _mat_value(value):
     if hasattr(value, "_fieldnames"):
         return {key: _mat_value(getattr(value, key)) for key in value._fieldnames}
     if isinstance(value, np.ndarray):
+        if not value.size:
+            # MATLAB represents unused options as 0x0 matrices. The archive keeps that shape.
+            return []
         if value.size == 1:
             return _mat_value(value.item())
         if value.dtype == object:

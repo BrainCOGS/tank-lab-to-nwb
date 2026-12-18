@@ -754,6 +754,7 @@ def test_mark_suite2p_mat_conversion(tmp_path, log, tiffs, run, monkeypatch):
         ops["filelist"] = np.array(ops.pop("file_list"), dtype=object)
         ops.pop("iplane")
         ops["xoff"] = ops["yoff"] = np.zeros(count, dtype="int32")
+        ops["h5py"] = np.empty((0, 0))
         cells["ops"][index, 0] = ops
         cells["stat"][index, 0] = np.load(folder / "stat.npy", allow_pickle=True)
         images[:, :, index] = np.arange(12).reshape(3, 4) + index
