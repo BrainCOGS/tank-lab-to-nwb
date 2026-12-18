@@ -11,9 +11,9 @@ from hdmf.common import DynamicTable, DynamicTableRegion, VectorData, VectorInde
 from hdmf.data_utils import AbstractDataChunkIterator, DataChunk
 from pynwb import NWBHDF5IO
 from pynwb.misc import Units
+from u19_alignment.ephys.pulses import pipeline_index_lag
 
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
-from . import pipeline_sync as ps
 from .probe import add_probe_electrodes, raw_channels
 from .sorting import read_sorting
 
@@ -250,7 +250,7 @@ ITERATION_TIME_MEANING = {
 
 def alignment_rows(sync, prepared=()):
     clock, stream, pipeline = sync.clock, sync.sync_stream, sync.pipeline
-    first_lag, later_lag = ps.pipeline_index_lag(pipeline.mode, stream.rate)
+    first_lag, later_lag = pipeline_index_lag(pipeline.mode, stream.rate)
     n_edges = sum(int(np.sum(np.asarray(e) >= 0)) for e in sync.edges)
     n_iterations = sum(np.asarray(e).size for e in sync.edges)
     seconds = np.concatenate(sync.iteration_seconds)
@@ -259,7 +259,8 @@ def alignment_rows(sync, prepared=()):
         ("probe_clock", clock.probe_clock, PROBE_CLOCK_MEANING[clock.probe_clock]),
         ("iteration_time", sync.iteration_time, ITERATION_TIME_MEANING[sync.iteration_time]),
         ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1): a few missed pulses were filled in from ViRMEn's logged times; see n_not_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
-        ("sync.file", stream.bin_path.name, f"The {stream.kind} file whose digital lines carry ViRMEn's trial and iteration signals and the 1 Hz sync wave. Its first sample is t = 0."),
+        ("sync.file", stream.bin_path.name, f"The {stream.kind} file whose lines carry ViRMEn's trial and iteration signals and the 1 Hz sync wave. Its first sample is t = 0."),
+        *_line_rows(sync.lines),
         ("sync.rate", repr(stream.rate), f"Its calibrated rate from the meta file ({'niSampRate' if stream.kind == 'nidq' else 'obSampRate'}), which divides the indices. The DB stores it rounded to a float, which the pipeline didn't compute with."),
         ("sync.file_create_time", stream.meta.get("fileCreateTime", ""), "The sync file's fileCreateTime on the rig's clock: session_start_time, to the second."),
         ("pipeline.mode", pipeline.mode, "How the pipeline read the iteration line: counter_bit0, bit 0 of ViRMEn's iteration counter, which changes every iteration; or pulse_signal, one pulse per iteration."),
@@ -287,6 +288,11 @@ def alignment_rows(sync, prepared=()):
             (f"{name}.map_residual_std_us", repr(sync_fit.residual_us["std"]), "Standard deviation of those residuals, in microseconds; a 5 kHz NIDQ step alone gives 58."),
             (f"{name}.map_knots", str(sync_fit.knots.size), "Knots of the piecewise-linear map; see ephys_sync_maps."),
         ]
+    for name in sync.probe_streams:
+        flat = np.concatenate(sync.iteration_seconds_on_probe(name))
+        sync_seconds = np.concatenate(sync.iteration_seconds) - clock.shift
+        moved = (flat - sync_seconds) * 1e3
+        rows.append((f"{name}.iteration_on_probe_ms", f"first {moved[0]:.3f}, middle {moved[moved.size // 2]:.3f}, last {moved[-1]:.3f}", f"How far the inverse of {name}'s sync map moves the iterations from sync-stream seconds onto {name}'s own seconds (sample / imSampRate since its AP file's first sample), in ms; ephys_iteration_edges' time_on_{name} holds every one."))
     for probe, _ in prepared:
         d = probe.departure
         fraction = d["spikes_changing_iteration"] / d["spikes_in_behavior"] if d["spikes_in_behavior"] else 0.0
@@ -297,6 +303,19 @@ def alignment_rows(sync, prepared=()):
     if sync.shift_microseconds:
         rows.append(("shift_seconds", repr(sync.shift_microseconds / 1e6), "Seconds added to every time so that nothing is negative: a probe mapped onto the sync stream started before it. session_start_time is earlier by the same amount."))
     return rows
+
+
+LINE_MEANING = {
+    "source": "Where the trial and iteration pulses were read: digital (bits of the digital word) or analog (OneBox XA inputs over a threshold).",
+    "trial": "The channel carrying a pulse at each trial's start.",
+    "iteration": "The channel carrying ViRMEn's iteration signal.",
+    "threshold_volts": "Analog only: a sample above this many volts is high.",
+    "chosen": "Why these channels: as U19's load_trial_iteration_signals chooses from the meta file, or asked for.",
+}
+
+
+def _line_rows(lines):
+    return [(f"lines.{key}", str(lines[key]), meaning) for key, meaning in LINE_MEANING.items() if lines.get(key) is not None]
 
 
 def sorting_rows(probe, how):
@@ -343,6 +362,7 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         ("edge_sample", "Sample of the sync stream where the line changed for this iteration, or -1 if the pipeline borrowed this index from ViRMEn's times.", edge),
         ("edge_time", "The edge's time in this file (half a sample before its first high sample), NaN if there's no edge.", edge_time),
         ("time", "The iteration's time in this file, by ephys_sync_alignment's iteration_time: the behavior frames' timestamps.", np.concatenate(sync.iteration_seconds)),
+        *[(f"time_on_{name}", f"The same time on {name}'s own clock: seconds since the first sample of its AP file by sample / imSampRate, through the inverse of its sync map (ephys_sync_maps). Compare spike_times.npy / imSampRate with it.", np.concatenate(sync.iteration_seconds_on_probe(name))) for name in sync.probe_streams],
     ]))
     knot_probe, knot_seconds, knot_values = [], [], []
     for name, fit in sync.clock.probes.items():

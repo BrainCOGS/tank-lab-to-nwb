@@ -297,7 +297,7 @@ def add_sync_edges(nwbfile, streams_and_clocks, name="spikeglx_sync_edges", n_sa
     return table
 
 
-# --- On a session's clock (tank_lab_to_nwb.ephys.clock.EphysClock, built by session.build_session_sync) ---------------
+# --- On a session's clock (u19_alignment.ephys.clock.EphysClock, built by session.build_session_sync) ---------------
 
 RAW_BANDS = ("lf",)  # what a session conversion writes unless asked: LF yes, AP only on request (docs/ephys-raw.md)
 

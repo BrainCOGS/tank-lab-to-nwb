@@ -24,12 +24,12 @@ import json
 from pathlib import Path
 
 import numpy as np
+from u19_alignment.ephys.clock import ITERATION_TIME, ITERATION_TIMES, PROBE_CLOCK, PROBE_CLOCKS
 
 from ..virmen.layout import DandiValidationError, organize_for_dandi
-from .clock import ITERATION_TIME, ITERATION_TIMES, PROBE_CLOCK, PROBE_CLOCKS
 from .convert import conversion_report, write_ephys_nwbfile
 from .raw import RAW_BANDS, verify_raw_ephys
-from .session import build_session_sync
+from .session import LINE_SOURCES, build_session_sync
 from .sorting import SortingError, find_sorter_folders
 from .units_only import CLOCK, TIED_TO, UnitsOnlyError, write_units_only
 from .verify import verify_ephys
@@ -73,7 +73,7 @@ def _kind(raw_bands):
 
 
 def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata=None, name=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None):
+            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None):
     """Convert, verify and report, and return the path of the file. See docs/ephys-timing.md for the two clock choices.
 
     `raw_bands` ("ap", "lf") are written from `raw_from` (default `raw_folder`) with the sync edges; see docs/ephys-raw.md.
@@ -87,11 +87,11 @@ def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{name or Path(log).stem}_{_kind(raw_bands)}.nwb"
     return convert_to_file(log, raw_folder, path, sorter_folders, session_date=session_date, metadata=metadata, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed,
-                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders)
+                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders, behavior_lines=behavior_lines)
 
 
 def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, metadata=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None):
+                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None):
     """What `convert` does, writing exactly `path` (its folder must exist), with the report beside it as `<stem>.report.json`.
 
     `sync_timestamps`, per-iteration times computed elsewhere (such as the DB's), are checked against the iteration
@@ -100,7 +100,7 @@ def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, me
     """
     path = Path(path)
     sorter_folders = {probe: resolve_sorter_folder(folder) for probe, folder in sorter_folders.items()}
-    sync = build_session_sync(raw_folder, Path(log), probes=sorted(sorter_folders), session_date=session_date, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed)
+    sync = build_session_sync(raw_folder, Path(log), probes=sorted(sorter_folders), session_date=session_date, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed, behavior_lines=behavior_lines)
     agreement = None if sync_timestamps is None else check_sync_timestamps(sync, sync_timestamps)
     raw_bands = tuple(raw_bands or ())
     raw = dict(bands=raw_bands, raw_folder=raw_from, sync_edges=sync_edges, max_seconds=raw_max_seconds) if raw_bands or sync_edges else None
@@ -216,7 +216,16 @@ def session_parser():
     parser.add_argument("--no-sync-edges", action="store_true", help="Leave out the table of every sync-line edge.")
     parser.add_argument("--dandiset", type=Path, help="Also name the file for DANDI under this folder and run dandi validate on it; a file dandi rejects is an error.")
     parser.add_argument("--bombcell", type=_probe_folder, action="append", default=[], help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.")
+    parser.add_argument("--line-source", choices=LINE_SOURCES, help="Where the trial and iteration pulses are: the digital word, or a OneBox's analog inputs. Default: analog for a OneBox that saves no digital word, else digital (as U19 chooses).")
+    parser.add_argument("--line-channels", type=int, nargs=2, metavar=("TRIAL", "ITERATION"), help="The trial and iteration channels: bits of digital word 0, or saved XA indices for analog. Default 1 2 (NIDQ bits, or OneBox XA1/XA2); a digital OneBox takes the busier of bits 0 and 1 as iteration.")
+    parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of the OneBox's obAiRangeMax.")
     return parser
+
+
+def behavior_lines_of(arguments):
+    """The BehaviorLines fields the command line set, or None for the defaults."""
+    lines = dict(source=arguments.line_source, channels=arguments.line_channels and tuple(arguments.line_channels), threshold_volts=arguments.ttl_threshold_volts)
+    return {key: value for key, value in lines.items() if value is not None} or None
 
 
 def main():
@@ -226,7 +235,7 @@ def main():
         return main_units_only(sys.argv[1:])
     arguments = session_parser().parse_args()
     print(convert(arguments.log, arguments.raw_folder, arguments.output, dict(arguments.sorted), session_date=arguments.date, name=arguments.name, probe_clock=arguments.probe_clock, iteration_time=arguments.iteration_time, allow_virmen_borrowed=arguments.allow_virmen_borrowed,
-                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell)))
+                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell), behavior_lines=behavior_lines_of(arguments)))
 
 
 if __name__ == "__main__":

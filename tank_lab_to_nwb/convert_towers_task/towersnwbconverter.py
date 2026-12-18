@@ -22,13 +22,13 @@ read from the run folder, so the old SpikeGLXAP and SpikeGLXLFP keys are refused
 from pathlib import Path
 
 from neuroconv import NWBConverter
+from u19_alignment.ephys.clock import ITERATION_TIME, PROBE_CLOCK
 
 from ..ephys import convert_session
-from ..ephys.clock import ITERATION_TIME, PROBE_CLOCK
 from ..ephys.raw import RAW_BANDS
 from ..virmen.interface import VirmenDataInterface
 
-CLOCK_DEFAULTS = dict(probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False, session_date=None)
+CLOCK_DEFAULTS = dict(probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False, session_date=None, behavior_lines=None)
 RAW_DEFAULTS = dict(raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None)
 # NWBFile entries the units file takes from the caller's metadata, by the names virmen.convert.build_nwbfile uses.
 NWBFILE_EDITS = ("session_description", "experimenter", "institution", "lab", "experiment_description", "keywords")
@@ -53,14 +53,14 @@ class TowersNWBConverter(NWBConverter):
     """A ViRMEn behavior session, with the sorted units of its Neuropixels probes when Kilosort keys are given.
 
     The subject and session come from the log, through the ndx-tank-metadata field registry. `probe_clock`,
-    `iteration_time`, `allow_virmen_borrowed` and `session_date` are the ephys converter's clock options, and `raw_bands`,
+    `iteration_time`, `allow_virmen_borrowed`, `session_date` and `behavior_lines` are the ephys converter's clock options, and `raw_bands`,
     `raw_from`, `sync_edges` and `raw_max_seconds` its raw-data options, all with its defaults; they apply only with
     units. `ttl_source`, the old TTL alignment, is refused.
     """
 
     data_interface_classes = {"VirmenData": VirmenDataInterface}
 
-    def __init__(self, source_data, ttl_source=None, sync_timestamps=None, verbose=False, *, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False, session_date=None,
+    def __init__(self, source_data, ttl_source=None, sync_timestamps=None, verbose=False, *, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False, session_date=None, behavior_lines=None,
                  raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None):
         if ttl_source is not None:
             raise ValueError("ttl_source: the TTL alignment it chose is gone. With units, give the raw run folder as source_data['SpikeGLX']; the clock is built from it (docs/ephys-timing.md).")
@@ -83,7 +83,7 @@ class TowersNWBConverter(NWBConverter):
         unknown = sorted(set(source_data) - set(self.data_interface_classes))
         if unknown:
             raise ValueError(f"{', '.join(unknown)}: TowersNWBConverter takes VirmenData, Kilosort or KilosortProbe<N>, and SpikeGLX")
-        clock = dict(probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed, session_date=session_date)
+        clock = dict(probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed, session_date=session_date, behavior_lines=behavior_lines)
         raw = dict(raw_bands=tuple(raw_bands or ()), raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds)
         if self.sorter_folders and spikeglx is None:
             raise ValueError(SPIKEGLX_NEEDED.format(keys=", ".join(sorted(self.sorter_folders))))

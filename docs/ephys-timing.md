@@ -1,7 +1,7 @@
 # How behavior and spikes share a clock
 
 An ephys session has one SpikeGLX run: a stream per Neuropixels probe (imec) and one on the NIDQ card or OneBox that
-also records ViRMEn's digital outputs. ViRMEn's log has its own clocks (see [virmen-timing.md](virmen-timing.md)). The
+also records ViRMEn's outputs. ViRMEn's log has its own clocks (see [virmen-timing.md](virmen-timing.md)). The
 converter follows the lab's definition of how they line up, from U19's `BehaviorSync` and this repository's
 `SYNC_DATA_PLAN.md`, and offers two departures from it, each switched separately and recorded in the file.
 
@@ -10,10 +10,11 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
 1. **The file's clock is the recording's.** t = 0 is the first sample of the sync file (`*nidq.bin`, or `*obx.bin` on
    a OneBox). `session_start_time` is that file's `fileCreateTime` (the rig's clock, to the second). Spikes aren't moved
    onto ViRMEn's clock; behavior is moved onto the recording's.
-2. **Each iteration takes the time of its own pulse.** ViRMEn changes a digital line every iteration (bit 0 of its
-   iteration counter, or one pulse per iteration) and pulses another at each trial's start. `pipeline_sync` is U19's
-   `BehaviorSync.make` from those lines on, ported line for line, and gives each logged iteration a sample of the sync
-   file: `iteration_idx_vector[trial][iteration]`. Its time is that sample over the sync file's rate. One for one:
+2. **Each iteration takes the time of its own pulse.** ViRMEn changes a line every iteration (bit 0 of its
+   iteration counter, or one pulse per iteration) and pulses another at each trial's start (see "Which lines" below).
+   `u19_alignment.ephys.pulses.pipeline_sync` is U19's `BehaviorSync.make` from those lines on, the same code U19
+   runs (U19-pipeline-python `packages/u19-alignment`, pinned in `pyproject.toml`), and gives each logged iteration a
+   sample of the sync file: `iteration_idx_vector[trial][iteration]`. Its time is that sample over the sync file's rate. One for one:
    nothing is fitted, nothing is rejected, and no limit applies to how far a pulse sits from ViRMEn's logged time.
 3. **Which vectors:** the regular ones when the pipeline's regular matching succeeds (`regular_sync_status` 1), the
    fixed ones when its fix path succeeds (`fixed_sync_status` 1), as `BehaviorSync.sync_data` stores them.
@@ -34,11 +35,28 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
 | Regular and fixed matching both fail (rec 80) | only `iteration_idx_vector_from_virmen`: each trial's start pulse plus ViRMEn's logged times, marked lower accuracy | stops, unless `allow_virmen_borrowed` (`--allow-virmen-borrowed`), which converts with those vectors and records `vectors: virmen_borrowed` |
 | Sessions before 2021-06-01 (digital-word counter) | nothing: U19 refuses them | stops (rec 33) |
 
+### Which lines
+
+`session.read_behavior_lines` chooses them as U19's `load_trial_iteration_signals` does, from the sync file's meta:
+
+| Sync file | Trial line | Iteration line |
+|---|---|---|
+| NIDQ | digital word 0, bit 1 | bit 2 |
+| OneBox that saves a digital word | bit 0 or 1 | the busier of the two |
+| OneBox that saves none (`snsXaDwSy=12,0,1` on Ryan Cho's rig) | analog XA1 over half of `obAiRangeMax` (2.5 V) | XA2, likewise |
+
+`behavior_lines` (`BehaviorLines(source, channels, threshold_volts)`, or `--line-source`, `--line-channels`,
+`--ttl-threshold-volts`) overrides any of the three for a rig wired otherwise. What was read, and why, is in
+`ephys_sync_alignment` (`lines.*`). On Ryan's rig the pulses are one per iteration (`pulse_signal`), and the first
+iteration's pulse can come up to 4.65 ms before its trial pulse; the shared code assigns iteration pulses to trials from
+6 ms before each trial pulse, so it isn't counted in the previous trial, and the pipeline keeps the trial pulse as the
+first iteration's index.
+
 ## The two departures
 
 Both are recorded in `processing/ecephys/ephys_sync_alignment` (`probe_clock`, `iteration_time`, with their measured
 sizes) and chosen with `convert(..., probe_clock=..., iteration_time=...)` or `--probe-clock`, `--iteration-time`.
-The defaults are `PROBE_CLOCK` and `ITERATION_TIME` at the top of `tank_lab_to_nwb/ephys/clock.py`, one line each,
+The defaults are `PROBE_CLOCK` and `ITERATION_TIME` at the top of `u19_alignment.ephys.clock`, one line each,
 until the lab decides.
 
 ### `probe_clock`: drift between the probe and the sync file
@@ -107,7 +125,7 @@ which is what the pipeline divided by when it computed its vectors. The converte
 `np.digitize(spike_times, iteration_times)`, where the iteration times come from the per-sample expansion of the
 vectors (`get_full_vector_samples`) and its transitions by `np.diff`: each is one sample before the index, and the
 session's first iteration is dropped. Its spike times are `sample / params.py sample_rate`, and it divides by the DB's
-rounded rate. `pipeline_sync.curated_clusters_iteration_times` reproduces those times. On S3, with CCI's own rates, 98.1 % of
+rounded rate. `u19_alignment.ephys.pulses.curated_clusters_iteration_times` reproduces those times. On S3, with CCI's own rates, 98.1 % of
 in-behavior spikes on both probes land in the same iteration as `np.digitize` on this file's iteration times; the rest
 fall in CCI's one-sample-early window. With `sample / imSampRate` instead, only 16.8 % (imec0) and 14.3 % (imec1)
 agree, because CCI's spike rate is the nominal 30000, up to 49 ms (imec0) and 87 ms (imec1) off by the file's end.
@@ -150,12 +168,14 @@ the raw file's sample 0: its DB parameters trim nothing, and on S3 the CatGT sor
 
 `processing/ecephys` holds `ephys_sync_alignment` (the rule, both choices, the pipeline's status and lag, each probe's
 drift and correction, and how many spikes change iteration under the chosen `probe_clock`), `ephys_iteration_edges`
-(each iteration: pipeline index, edge sample, edge time, the time used), `ephys_sync_maps` (each probe's map) and a
+(each iteration: pipeline index, edge sample, edge time, the time used, and `time_on_<probe>`, the same time on each
+probe's own clock, `sample / imSampRate` since its AP file's first sample, through the inverse of its sync map, which is
+what a probe-native spike time is compared with), `ephys_sync_maps` (each probe's map) and a
 `sorting_<probe>` table per probe (sorter, version, input, why sample 0 is the raw file's, cluster tables read).
 
 ## The libraries, and the one direct read
 
-neo, SpikeInterface and neuroconv do the reading: the NIDQ or OneBox digital word and each SY word come from
+neo, SpikeInterface and neuroconv do the reading: the NIDQ or OneBox digital word (or a OneBox's XA inputs) and each SY word come from
 SpikeInterface's SpikeGLX reader, a chunk at a time (neo reads every channel of a block before picking one, which took
 a 14-channel OneBox file to 3.4 GB), and the geometry, devices, groups and electrodes come from neuroconv and
 probeinterface. Two library limits shape how:
