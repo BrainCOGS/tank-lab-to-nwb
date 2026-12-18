@@ -565,13 +565,19 @@ def test_more_alignment_rows_can_be_added_and_are_verified(tmp_path, log, tiffs)
         verify_imaging(prepared, path, tiffs, max_frames_per_plane=2)
 
 
-def test_interleaved_channels_keep_one_frame_clock(tmp_path, log):
+@pytest.mark.parametrize("channel_save", ["[1 2]", "[1;\t2]"])
+def test_interleaved_channels_keep_one_frame_clock(tmp_path, log, channel_save):
     def gating(number, rows, cols):
         return -frame_pixels(number, rows, cols)
 
     # An odd file boundary and partial final volume test that depth continues across TIFFs.
     paths = write_acquisition(
-        tmp_path, 801, frames_per_file=301, packets=_frame_packets(log, 801), gating_pixels=gating
+        tmp_path,
+        801,
+        frames_per_file=301,
+        packets=_frame_packets(log, 801),
+        software_text=software(**{"SI.hChannels.channelSave": channel_save}),
+        gating_pixels=gating,
     )
     output = tmp_path / "interleaved.nwb"
     prepared = convert_session(log, paths, output, file="session.mat")

@@ -78,7 +78,9 @@ def _read_headers(tiff_paths):
                     channels = (
                         2
                         if re.search(
-                            r"^SI\.hChannels\.channelSave = \[\s*1[ ;]+2\s*\]\s*$", files[-1]["software"], re.MULTILINE
+                            r"^[ \t]*SI\.hChannels\.channelSave = [ \t]*\[?[ \t]*1[; \t]+2[ \t]*\]?[ \t\r]*$",
+                            files[-1]["software"],
+                            re.MULTILINE,
                         )
                         else 1
                     )
