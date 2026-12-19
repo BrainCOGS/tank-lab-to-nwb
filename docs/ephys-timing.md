@@ -45,6 +45,11 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
 | NIDQ | digital word 0, bit 1 | bit 2 |
 | OneBox that saves a digital word | bit 0 or 1 | the busier of the two |
 | OneBox that saves none (`snsXaDwSy=12,0,1` on Ryan Cho's rig) | analog XA1 over half of `obAiRangeMax` (2.5 V) | XA2, likewise |
+| NIDQ with `--line-source analog` (Ryan Cho's Rig1: `snsMnMaXaDw=0,0,8,1`, a silent digital word) | analog XA1 over half of `niAiRangeMax` (2.5 V) | XA2, likewise |
+
+A NIDQ's 1 Hz sync wave is on a digital line (`syncNiChanType=0`, bit `syncNiChan`) or an analog input
+(`syncNiChanType=1`, XA`syncNiChan` over `syncNiThresh` volts, as SpikeGLX thresholds it; Ryan Cho's Rig1 uses XA0 at
+1.1 V). The analog one is read only from files that save every channel and no MN/MA input.
 
 `behavior_lines` (`BehaviorLines(source, channels, threshold_volts)`, or `--line-source`, `--line-channels`,
 `--ttl-threshold-volts`) overrides any of the three for a rig wired otherwise. What was read, and why, is in

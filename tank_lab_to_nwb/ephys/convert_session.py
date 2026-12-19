@@ -216,9 +216,9 @@ def session_parser():
     parser.add_argument("--no-sync-edges", action="store_true", help="Leave out the table of every sync-line edge.")
     parser.add_argument("--dandiset", type=Path, help="Also name the file for DANDI under this folder and run dandi validate on it; a file dandi rejects is an error.")
     parser.add_argument("--bombcell", type=_probe_folder, action="append", default=[], help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.")
-    parser.add_argument("--line-source", choices=LINE_SOURCES, help="Where the trial and iteration pulses are: the digital word, or a OneBox's analog inputs. Default: analog for a OneBox that saves no digital word, else digital (as U19 chooses).")
+    parser.add_argument("--line-source", choices=LINE_SOURCES, help="Where the trial and iteration pulses are: the digital word, or the analog (XA) inputs of a OneBox or NIDQ. Default: analog for a OneBox that saves no digital word, else digital (as U19 chooses); a NIDQ wired like Ryan Cho's Rig1 needs analog.")
     parser.add_argument("--line-channels", type=int, nargs=2, metavar=("TRIAL", "ITERATION"), help="The trial and iteration channels: bits of digital word 0, or saved XA indices for analog. Default 1 2 (NIDQ bits, or OneBox XA1/XA2); a digital OneBox takes the busier of bits 0 and 1 as iteration.")
-    parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of the OneBox's obAiRangeMax.")
+    parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of obAiRangeMax (OneBox) or niAiRangeMax (NIDQ).")
     return parser
 
 
