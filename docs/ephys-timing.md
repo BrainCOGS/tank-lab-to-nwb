@@ -278,10 +278,12 @@ A probe that fails has its units left out; the session is refused if none is lef
 because voltage and spikes that agree are evidence, not a record of which file was sorted. A sorting whose recorded length
 disagrees with the raw file is refused without looking. A cut probe with spikes past the end of its file is judged the same way.
 
-The limits come from 43 sortings of 31 sessions (Kilosort 2 to 4). Of the 42 known or believed to be right, 38 pass. Two of the others
-fade for part of the recording, and two have no spikes left in the last window, after behavior ended. The 43rd, long known
-to be of another recording, has no spikes at its times. Against 300 deliberately wrong pairs (sample 0 moved by 5, 20, 60,000 or
--3,000,000 samples, another session's sorting, another probe's) no window passed: the most was 45 % of the units.
+The limits come from 48 sortings of the lab (Kilosort 2 to 4). Of the 47 known or believed to be right, 43 pass. Two of the others
+fade for part of the recording, and two have no spikes left in the last window, after behavior ended. The 48th, long known
+to be of another recording, has no spikes at its times. Against 320 deliberately wrong pairs (sample 0 moved by 5, 20, 60,000 or
+-3,000,000 samples, another session's sorting, another probe's) no window passed: the most was 55 % of the units. Of 18,596 short checks
+on right sortings, 98.9 % found the spikes at their own samples, and one, in a probe that fails anyway, put them over 10 samples away. With the
+spikes moved by 120 samples, 98.6 % of the checks said so.
 
 Because every window has to pass, a weak stretch of a right sorting also fails. A sample 0 that is wrong by 3 samples (0.1 ms) or
 less isn't noticed, nor is a stretch of under 10 s that is moved by itself. The numbers are in the file: `raw_voltage_check_<probe>` and `raw_voltage_stretches_<probe>` in `processing/ecephys`, a row of
