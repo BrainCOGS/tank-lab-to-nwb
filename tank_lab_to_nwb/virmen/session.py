@@ -8,10 +8,11 @@ import json
 from dataclasses import dataclass, field as dataclass_field
 
 import numpy as np
-from ndx_tank_metadata.registry import Field, load_registry
+from ndx_tank_metadata.registry import Field
 
 from .coerce import LossyConversionError, coerce
-from .loader import Enum, FunctionHandle, records
+from .loader import Enum, FunctionHandle, drop_never_run_trials, records
+from .registry import converter_registry
 from .timebase import BLOCK_STAMP, SESSION_END, ClockAnchorError, ClockMap, datevec_to_datetime, map_clock, seconds_between
 
 TRIAL = "log.block.trial."
@@ -824,5 +825,15 @@ def encode_setting(value):
 
 
 def normalize_log(log, file, registry=None):
-    """Normalize a decoded log. Raises LossyConversionError rather than change a value."""
-    return _Normalizer(log, str(file), registry or load_registry()).normalize()
+    """Normalize a decoded log. Raises LossyConversionError rather than change a value.
+
+    Trial slots ViRMEn preallocated and never ran, after a block's last trial, are left out and listed in
+    coverage.dropped (see loader.ran_trials)."""
+    log, never_run = drop_never_run_trials(log)
+    normalizer = _Normalizer(log, str(file), registry or converter_registry())
+    for block, (first, last) in never_run.items():
+        normalizer.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
+            f"{last - first + 1} trial slots that never ran (start NaN, no iterations, time, position or choice) after the block's last trial: "
+            "ViRMEn preallocates a block's trials. Left out, as U19's ingestion leaves trials with no choice (TowersBlock.fixLogs)."
+        )
+    return normalizer.normalize()

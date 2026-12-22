@@ -782,3 +782,51 @@ class TestEmptyTextAttributes:
     def test_text_with_a_value_stays(self):
         session = _normalize(make_log())
         assert session.animal["manipulationType"] == "none"
+
+
+def _never_run(template):
+    """A trial slot ViRMEn preallocated and never ran, as d1_265_dual_20260209's block 6 holds 488 of: start and duration
+    NaN, iterations 0, every per-trial array empty."""
+    slot = {name: np.zeros((0, 0)) for name in template}
+    slot.update(start=np.array([[np.nan]]), duration=np.array([[np.nan]]), iterations=np.array([[0]], dtype="uint32"), viStart=np.array([[0]], dtype="uint32"),
+                comment="", position=np.zeros((0, 3)), velocity=np.zeros((0, 3)), sensorDots=np.zeros((0, 5), dtype="int16"), collision=np.zeros((0, 0), dtype=bool))
+    return slot
+
+
+class TestNeverRunTrials:
+    def test_slots_after_a_blocks_last_trial_are_dropped_and_listed(self):
+        trials = [make_trial(start=1.0), make_trial(start=5.0, choice=R)]
+        log = make_log([make_block(trials + [_never_run(trials[0]) for _ in range(3)])])
+        session = _normalize(log)
+        assert len(_column(session.trials, "start_time").data) == 2
+        assert any("3 trial slots" in reason for reason in session.coverage.dropped.values())
+        # The ephys pulse matching counts the same trials.
+        from tank_lab_to_nwb.ephys.session import saved_trials
+
+        assert len(saved_trials(log)) == 2
+
+    def test_a_slot_before_a_real_trial_is_refused(self):
+        trials = [make_trial(start=1.0), make_trial(start=5.0)]
+        with pytest.raises(ConversionError, match="is NaN"):
+            _normalize(make_log([make_block([trials[0], _never_run(trials[0]), trials[1]])]))
+
+    def test_a_trailing_slot_with_logged_iterations_is_refused(self):
+        trial = make_trial(start=1.0)
+        slot = _never_run(trial)
+        slot["time"] = np.zeros((2, 1))
+        with pytest.raises(ConversionError, match="is NaN"):
+            _normalize(make_log([make_block([trial, slot])]))
+
+
+class TestLaserTrialType:
+    def test_the_third_laser_region_is_kept(self):
+        # poisson_blocks_laser_scott draws LaserTrialType from [1 2 3] under lsrepoch CueHalf1_CueHalf2_Mem; 3 is the delay.
+        trials = [make_trial(start=1.0, LaserTrialType=scalar(0)), make_trial(start=5.0, LaserTrialType=scalar(3))]
+        column = _column(_normalize(make_log([make_block(trials, lsrepoch="CueHalf1_CueHalf2_Mem")])).trials, "LaserTrialType")
+        assert column.data.tolist() == [0, 3] and column.data.dtype == np.int8
+        assert "3=" in column.description and "CueHalf1_CueHalf2_Mem" in column.description
+
+    def test_an_unknown_code_is_still_refused(self):
+        trials = [make_trial(start=1.0, LaserTrialType=scalar(4))]
+        with pytest.raises(LossyConversionError, match="not a known code"):
+            _normalize(make_log([make_block(trials)]))
