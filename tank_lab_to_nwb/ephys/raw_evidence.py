@@ -25,7 +25,7 @@ LAGS = 300  # samples to each side
 AT_ZERO = 3  # samples: a unit's largest average may sit this far from its spike times
 HALF = 15  # samples of the template used to each side of its extremum
 SMOOTH = 61  # samples: the running mean taken off the voltage
-# Limits, from the lab's sortings (docs/ephys-timing.md): right pairs reach 0.6 to 1 of the units in every window, wrong ones at most 0.4, or 0.45 when
+# Limits, from the lab's sortings (docs/ephys-timing.md): right pairs reach 0.6 to 1 of the units in every window, wrong ones at most 0.55, highest when
 # sample 0 is only 5 samples off. A weak stretch of a right pair can fail too: the check then can't tell, and says no.
 MIN_UNITS = 10
 MIN_FRACTION = 0.6

@@ -263,6 +263,16 @@ def test_gaps_and_pulses_after_the_log_are_solved_together(onebox, monkeypatch, 
         assert any(row["status"] != ESTIMATED and str(extra) in row["count"] for row in rows)
 
 
+@pytest.mark.parametrize("late", [0.006, 0.0125, 0.3, 1.5, 30.0])
+def test_the_recordings_last_pulse_is_late_and_that_is_no_doubt(late):
+    logged, pulses, falls, trial_pulses = recording()
+    pulses[-1][-1] += late
+    falls[-1][-1] += late
+    true = np.concatenate(pulses)
+    match = match_pulses(logged, true, np.concatenate(falls), trial_pulses, [100] * 8, END, may_end_early=True)
+    assert not match.missing.any() and not match.uncertain.any() and match.unlogged == 0
+
+
 def test_a_rig_that_runs_slowly_is_not_a_shift():
     """In trial 4 every frame takes 90 ms and every pulse is 25 to 80 ms late, but none waits until the next one is due."""
     logged, pulses, falls, trial_pulses = recording()

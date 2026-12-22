@@ -332,7 +332,8 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end, may_end_early
             due = times + delay
             tails = [0]
             if at_end:
-                past = int(np.count_nonzero(pulses[mine] > due[-1] + EARLY))  # only these can be of an iteration that isn't logged
+                frame = np.median(np.diff(times))
+                past = int(np.count_nonzero(pulses[mine] > due[-1] + max(frame - EARLY, EARLY)))  # only these can be of an iteration that isn't logged
                 fewest = max(-n_missing, 0)
                 tails = sorted({tail for tail in [fewest, *range(max(fewest, past - TAIL_CHOICES), past + 1)] if fewest <= tail <= past and n_missing + tail <= MAX_MISSING_FRACTION * n})
                 if not tails:
