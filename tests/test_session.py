@@ -390,9 +390,12 @@ class TestLicks:
         log["version"]["code"] = FunctionHandle("LSTT_Active_TrialStructure_EF")
         return log
 
-    def test_two_row_licks_split(self):
+    @pytest.mark.parametrize("code", ["LSTT_Active_TrialStructure_EF", "poisson_LinearTrack_TrialStructure_EF"])
+    def test_two_row_licks_split(self, code):
         licks = np.array([[10, 20], [1, 2]], dtype="float32")
-        session = _normalize(self._events(make_trial(licks=licks)))
+        log = self._events(make_trial(licks=licks))
+        log["version"]["code"] = FunctionHandle(code)
+        session = _normalize(log)
         assert _column(session.trials, "licks_iteration").data.tolist() == [10, 20]
         assert _column(session.trials, "licks_value").data.dtype == np.int32
 

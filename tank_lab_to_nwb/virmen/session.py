@@ -771,7 +771,8 @@ class _Normalizer:
         ):
             return "doorstop"
         if not any(code in doorstop_codes for code in codes) and (
-            all("lstt" in code for code in codes) or any("state_ports" in row or "counter_licks" in row for row in rows)
+            all("lstt" in code or code == "poisson_lineartrack_trialstructure_ef" for code in codes)
+            or any("state_ports" in row or "counter_licks" in row for row in rows)
         ):
             return "events"
         return "unknown"
