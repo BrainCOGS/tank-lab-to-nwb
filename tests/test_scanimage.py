@@ -37,6 +37,21 @@ def test_i2c_packets_decode_to_block_trial_iteration(tmp_path):
     assert found["timestamp"].tolist() == [0.03, 0.05, 0.055]
 
 
+def test_only_the_all_zero_packets_before_the_first_real_one_are_set_aside(tmp_path):
+    # ViRMEn before October 2021 sent 0/0/0 until its first trial began.
+    packets = {1: [(0.001, (0, 0, 0))], 2: [(0.03, (1, 1, 1))], 3: [(0.05, (0, 0, 0))]}
+    acquisition = read_acquisition(write_acquisition(tmp_path, 4, packets=packets))
+    assert acquisition.idle_packet_times == (0.001,)
+    assert acquisition.packets["timestamp"].tolist() == [0.03, 0.05]
+    assert acquisition.packets["frame_index"].tolist() == [1, 2]
+
+
+@pytest.mark.parametrize("packet", [(0, 0, 0), (1, 0, 0), (0, 0, 5)])
+def test_packets_are_kept_when_nothing_real_follows_or_they_are_not_all_zero(tmp_path, packet):
+    acquisition = read_acquisition(write_acquisition(tmp_path, 2, packets={1: [(0.001, packet)]}))
+    assert acquisition.idle_packet_times == () and acquisition.packets["timestamp"].tolist() == [0.001]
+
+
 def test_no_packets_gives_empty_columns(tmp_path):
     found = read_acquisition(write_acquisition(tmp_path, 2)).packets
     assert found["timestamp"].size == 0 and found["iteration"].size == 0
