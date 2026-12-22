@@ -109,7 +109,13 @@ def _read_headers(tiff_paths):
     return dict(columns={name: np.array(values)[order] for name, values in columns.items()}, packets=packets, epochs=epochs, files=files, file_times=file_times, paths=paths)
 
 
-def _check_packets(table, packets):
+def _check_packets(table, packets, alignment):
+    # The 0/0/0 packets before the first real one are recorded by time in the alignment table instead.
+    first = next((position for position, packet in enumerate(packets) if any(packet[2:])), 0)
+    idle, packets = packets[:first], packets[first:]
+    recorded = {key: value for key, value in zip(alignment["key"].asstr()[()], alignment["value"].asstr()[()])}.get("acquisition.idle_packets", "[]")
+    if json.loads(recorded) != [packet[1] for packet in idle]:
+        raise RoundTripError(f"idle I2C packets: the file records {recorded}, the TIFFs hold {[packet[1] for packet in idle]}")
     stored = np.column_stack([table[name][()] for name in ("frame_index", "timestamp", "block", "trial", "iteration")]) if packets else np.zeros((0, 5))
     expected = np.array(packets, dtype="float64") if packets else np.zeros((0, 5))
     _equal(stored, expected, "I2C packets")
@@ -153,7 +159,7 @@ def check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows=()
     if "clock_run" in frames:
         _equal(frames["clock_run"][()], prepared.frame_run, "frames.clock_run")
     table = scanimage["scanimage_i2c_packets"]
-    _check_packets(table, packets)
+    _check_packets(table, packets, scanimage["scanimage_alignment"])
     _equal(table["elapsed"][()], prepared.packet_elapsed, "packet elapsed times")
     _equal(table["session_time"][()], prepared.packet_times, "packet session times")
     _equal(table["used_in_fit"][()], prepared.packet_used, "used_in_fit")
