@@ -103,6 +103,31 @@ def split_runs(base, split_files, stack=None):
     return roots
 
 
+OTHER_BEFORE, OTHER_AFTER = 4, 7
+
+
+def _add_other_acquisitions(roots, counts=(OTHER_BEFORE, OTHER_AFTER)):
+    """Make each split run one that also read a file of another acquisition before and after this one's.
+
+    `counts` are the frames its db says those two files have; the arrays always hold OTHER_BEFORE and OTHER_AFTER.
+    """
+    for root in roots:
+        folder = root / "plane0"
+        db = np.load(folder / "db.npy", allow_pickle=True).item()
+        own = [str(name) for name in db["file_list"]]
+        others = [own[0].replace("mouse_00001", f"mouse_0000{number}") for number in (0, 2)]
+        frames = db["nframes"] + OTHER_BEFORE + OTHER_AFTER
+        np.save(folder / "db.npy", {**db, "file_list": [others[0], *own, others[1]], "frames_per_file": [counts[0], *db["frames_per_file"], counts[1]], "nframes": frames})
+        movie = np.fromfile(folder / "data.bin", dtype="int16").reshape(-1, db["Ly"], db["Lx"])
+        movie = np.concatenate([movie[-OTHER_BEFORE:] + 7, movie, movie[:OTHER_AFTER] + 7]).astype("int16")
+        movie.tofile(folder / "data.bin")
+        np.save(folder / "F.npy", movie[:, 1, 2].astype("float32")[None, :])
+        np.save(folder / "Fneu.npy", np.ones((1, frames), dtype="float32"))
+        np.save(folder / "spks.npy", np.zeros((1, frames), dtype="float32"))
+        reg = np.load(folder / "reg_outputs.npy", allow_pickle=True).item()
+        np.save(folder / "reg_outputs.npy", {**reg, "xoff": np.zeros(frames, dtype="int64"), "yoff": np.zeros(frames, dtype="int64")})
+
+
 @pytest.fixture
 def stack(tmp_path, log):
     return _write_stack(tmp_path / "originalStacks", log)
@@ -395,6 +420,49 @@ class TestSplitRoute:
         root = stack_run(tmp_path / "s2p", stack)
         with pytest.raises(ValueError, match="plane 0"):
             match_planes(root, read_acquisition(split, allow_incomplete=True))
+
+
+class TestSplitRunsOverSeveralAcquisitions:
+    """Suite2p read the split copies of this acquisition between those of two others."""
+
+    @pytest.mark.parametrize("given", ["stack", "split"])
+    def test_only_this_acquisitions_frames_are_written(self, tmp_path, log, stack, split, given):
+        tiffs, own = (stack, dict(stack=stack)) if given == "stack" else (split, {})
+        roots = split_runs(tmp_path / "s2p", split, **own)
+        alone = [np.load(root / "plane0/F.npy") for root in roots]
+        _add_other_acquisitions(roots)
+        path = tmp_path / "out.nwb"
+        prepared = convert_suite2p(log, tiffs, roots, path, file="session.mat", allow_incomplete=given == "split")
+        assert not validate(path=str(path))
+        planes = match_planes(roots, prepared.acquisition)
+        assert [(p.start, p.run_frames) for p in planes] == [(OTHER_BEFORE, N_FRAMES + OTHER_BEFORE + OTHER_AFTER)] * 3
+        for field, traces in zip(prepared.acquisition.fields, alone):
+            np.testing.assert_array_equal(_field_series(path, f"Fluorescence/{field.label}/data"), traces.T)
+        with h5py.File(path) as file:
+            assert "also read 2 TIFFs of other acquisitions" in file["general/notes"].asstr()[()]
+
+    def test_a_wrong_offset_is_caught_by_the_pixels(self, tmp_path, stack, split):
+        roots = split_runs(tmp_path / "s2p", split, stack=stack)
+        _add_other_acquisitions(roots, counts=(OTHER_BEFORE + 1, OTHER_AFTER - 1))
+        with pytest.raises(ValueError, match="Plane0Roi1.*mapping"):
+            prove_frame_mapping(read_acquisition(stack), roots)
+
+    @pytest.mark.parametrize("change", [
+        lambda names: [names[0].replace("_ROI01_", "_ROI02_"), *names[1:]],  # another field's copies among the others
+        lambda names: [names[0].replace("_ROI01_z1", ""), *names[1:]],  # an original among the copies
+        lambda names: [names[0].replace("mouse_00000", "mouse_00001").replace("_00001.tif", "_00009.tif"), *names[1:]],  # more of this acquisition
+        lambda names: [names[0], names[2], names[1], *names[3:]],  # out of order
+    ])
+    def test_anything_but_one_unbroken_stretch_is_refused(self, tmp_path, stack, split, change):
+        roots = split_runs(tmp_path / "s2p", split, stack=stack)
+        _add_other_acquisitions(roots)
+        path = roots[0] / "plane0/db.npy"
+        db = np.load(path, allow_pickle=True).item()
+        names = change(db["file_list"])
+        assert names != db["file_list"]
+        np.save(path, {**db, "file_list": names})
+        with pytest.raises(ValueError, match="plane 0"):
+            match_planes(roots, read_acquisition(stack))
 
 
 class TestCompanion:

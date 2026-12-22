@@ -108,6 +108,10 @@ every other file has another acquisition's name, the converter keeps only this a
 series. The frame mapping above is run on that stretch, so a wrong offset stops the conversion. ROIs, classification and summary
 images come from the whole run. The file's notes name the other TIFFs, and the archived source files are uncut.
 
+This also works for a run over split copies (`<stem>_ROI01_z01_<number>.tif`), whether the converter is given the original
+stack or the split files. Each name is resolved to its acquisition, file number, ROI and depth first. All files of a run must
+be of one ROI and depth.
+
 ## NWB representation and inventory
 
 `processing/ophys` contains one `PlaneSegmentation` linked to one `ImagingPlane` per plane, all ROIs in source order,
@@ -169,7 +173,8 @@ split copies carry the splitter's rounded times and its lag, which understates t
 mapping below: a run whose pixels weren't the clipped rows fails it.
 
 Refused, each with an error naming the folder: a plane folder whose `file_list` differs from the given TIFFs or their split
-copies, or mixes original and split names, or several ROIs or depths; a run over one split folder with more than one plane or
+copies, or mixes original and split names, or several ROIs or depths, or holds other acquisitions' files in any way but the
+one [above](#a-run-over-several-acquisitions); a run over one split folder with more than one plane or
 with `lines`; `lines` that aren't one block of rows equal to a ROI's; whole pages of a plane holding several ROIs; a folder
 number other than `iplane x nrois + iroi`; a plane folder missing from, or extra to, what its `db.npy` describes, or named
 `plane*` without a number; any field held by no folder or by two; the same or nested Suite2p folders given twice; split runs
