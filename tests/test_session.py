@@ -537,8 +537,45 @@ class TestStimulusPairs:
         with pytest.raises(ConversionError, match="pairNum"):
             _normalize(make_log([make_block(self._trial(1.0, 3))]))
 
+    def test_probe_pair_uses_separate_table_and_keeps_both_running_counts(self):
+        probe = _stimulus_table([[1, 1, "A", 6, 6, 2, 1, 1]])
+        trials = [
+            self._trial(1.0, 1, StartCycle=single(3), EndCycle=single(9),
+                        isProbeTrial=scalar(False), probeTable=probe),
+            self._trial(9.0, 1, StartCycle=single(6), EndCycle=single(6),
+                        isProbeTrial=scalar(True), probeTable=probe),
+        ]
+        session = _normalize(make_log([make_block(trials)]))
+        assert _column(session.stimulus_pairs, "is_probe").data.tolist() == [False, False, True]
+        assert _column(session.stimulus_pairs, "Side").data.tolist() == ["L", "R", "A"]
+        assert _column(session.trials, "stimulus_pair").data.tolist() == [0, 2]
+        assert _column(session.trials, "NTotal").data.tolist() == [1, 0, 1, 0]
+        assert _column(session.trials, "probe_NTotal").data.tolist() == [2, 2]
+        assert _column(session.trials, "probe_NLeft").data.tolist() == [1, 1]
+        assert _column(session.trials, "probe_NRight").data.tolist() == [1, 1]
+
+    def test_probe_pair_with_contradictory_cycles_is_refused(self):
+        probe = _stimulus_table([[1, 1, "L", 6, 6, 2, 1, 1]])
+        trial = self._trial(1.0, 1, StartCycle=single(3), EndCycle=single(9),
+                            isProbeTrial=scalar(True), probeTable=probe)
+        with pytest.raises(ConversionError, match="row 0: .*Sa/Sb"):
+            _normalize(make_log([make_block(trial)]))
+
     def test_session_without_a_table_has_no_pairs(self):
         assert _normalize(make_log()).stimulus_pairs == []
+
+    def test_probe_history_is_kept_on_ordinary_and_probe_trials(self):
+        probe = _stimulus_table([[1, 1, "A", 6, 6, 2, 1, 1]])
+        trials = [
+            self._trial(1.0, 1, StartCycle=single(3), EndCycle=single(9), isProbeTrial=scalar(False),
+                        probeTable=probe, hitHistory=single(1), classHistory=single(1)),
+            self._trial(9.0, 1, StartCycle=single(6), EndCycle=single(6), isProbeTrial=scalar(True),
+                        probeTable=probe, hitHistory=single(1), classHistory=single(1)),
+        ]
+        session = _normalize(make_log([make_block(trials)]))
+        for name in ("classHistory", "hitHistory"):
+            assert _column(session.trials, name).data.tolist() == [[1.0], [1.0]]
+            assert f"log.block.trial.{name}" not in session.coverage.dropped
 
     def test_history_fields_are_dropped_and_reported(self):
         trial = self._trial(1.0, 1, hitHistory=np.array([[1.0]]), classHistory=np.array([[1.0]]), trialNum=single(1))
@@ -687,6 +724,28 @@ class TestCoverage:
         assert "log.version.variables.lCue" in coverage.settings
         assert "log.block.trial.comment" in coverage.dropped
         assert "log.block" in coverage.structural
+
+    def test_surveyed_empty_trial_fields_keep_populated_values_in_a_ragged_column(self):
+        log = make_log([make_block([
+            make_trial(measuredVoltage=np.array([[0.125, 0.25]], dtype="float32"), comment="recorded"),
+            make_trial(start=9.0, measuredVoltage=np.empty((0, 0))),
+        ])])
+        session = _normalize(log)
+        column = _column(session.trials, "measuredVoltage")
+        assert column.data.tolist() == [[0.125, 0.25]]
+        assert column.index.tolist() == [1, 1]
+        assert "log.block.trial.measuredVoltage" not in session.coverage.dropped
+        assert _column(session.trials, "comment").data.tolist() == ["recorded", ""]
+
+    def test_surveyed_empty_struct_and_camera_setting_keep_populated_values(self):
+        log = make_log()
+        log["version"]["mazes"][0]["color"] = {"wall": np.array([[1.0, 0.5, 0.0]])}
+        log["version"]["rig"]["top_cam_format"] = "format"
+        session = _normalize(log)
+        settings = {key: value for key, value, _ in session.settings}
+        color = next(value for key, value in settings.items() if key.endswith(".color"))
+        assert json.loads(color) == {"wall": [[1.0, 0.5, 0.0]]}
+        assert settings["log.version.rig.top_cam_format"] == "format"
 
     def test_unregistered_trial_scalar_becomes_a_column_and_is_reported(self):
         session = _normalize(make_log([make_block(make_trial(newField=single(1.5)))]))
@@ -839,3 +898,73 @@ class TestLaserTrialType:
         trials = [make_trial(start=1.0, LaserTrialType=scalar(4))]
         with pytest.raises(LossyConversionError, match="not a known code"):
             _normalize(make_log([make_block(trials)]))
+
+
+@pytest.mark.parametrize("empty", ["", np.empty((0, 0))])
+def test_optional_empty_video_preset_is_omitted_with_note(empty):
+    log = make_log()
+    log["animal"]["behaviorVideo"] = empty
+    session = _normalize(log)
+    assert "behaviorVideo" not in session.animal
+    assert session.coverage.omitted["log.animal.behaviorVideo"] == "behaviorVideo is empty in this session."
+
+
+def test_required_empty_world_name_is_refused():
+    log = make_log()
+    log["version"]["name"] = ""
+    with pytest.raises(ConversionError, match=r"log.version.name: .*required"):
+        _normalize(log)
+
+
+def _doorstop_trials(columns=2, lengths=((4, 7), (3, 6), (6, 8))):
+    """Trials as doorstop_track.m saves them, from one lick state per iteration. lengths: (position rows, logged iterations)."""
+    trials, truth, before = [], [], None
+    for number, (frames, ticks) in enumerate(lengths):
+        state = (np.arange(1, ticks + 1) * (number + 3) % 5 % 2).astype("float32")
+        own = np.column_stack([np.arange(1, frames), state[: frames - 1]])
+        rows = [own]
+        if before is not None:
+            old, old_frames = before
+            left = np.arange(max(frames, old_frames), len(old) + (columns == 1))
+            if columns == 2:
+                rows.insert(0, [[len(old), old[-1]]])
+            rows.append(np.column_stack([left, old[left - 1]]))
+            truth[-1] += [(number - 1, i, old[i - 1]) for i in ([*left, len(old)] if columns == 2 else left)]
+        truth.append([(number, i, state[i - 1]) for i in range(1, frames)])
+        licks = np.concatenate(rows)[:, -columns:].astype("float32")
+        trials.append(make_trial(start=10.0 * number, n_frames=frames, n_iti=ticks - frames, licks=licks))
+        before = state, frames
+    return trials, [row for part in truth for row in part]
+
+
+@pytest.mark.parametrize("columns", [1, 2])
+def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
+    trials, truth = _doorstop_trials(columns)
+    session = _normalize(make_log([make_block(trials)]))
+    series = _series(session, "LickState")
+    block = _series(session, "position").timestamps[0]  # the first trial starts at 0 on the block's clock
+    starts = [block + np.asarray(t["start"]).item() for t in trials]
+    np.testing.assert_allclose(series.timestamps, [starts[t] + trials[t]["time"].ravel()[i - 1] for t, i, _ in truth])
+    assert series.data.tolist() == [state for *_, state in truth]
+    assert (np.diff(series.timestamps) > 0).all()
+
+
+def test_doorstop_licks_after_a_restart_carry_nothing_over():
+    trials, _ = _doorstop_trials()
+    trials[1]["licks"] = trials[1]["licks"][1:3]  # only its own iterations, 1 and 2
+    session = _normalize(make_log([make_block(trials[:1]), make_block(trials[1:2])]))
+    assert _series(session, "LickState").data.size == 3 + 2
+
+
+@pytest.mark.parametrize("change", ["number", "extra", "value"])
+def test_doorstop_licks_that_break_the_layout_are_refused(change):
+    trials, _ = _doorstop_trials()
+    licks = trials[1]["licks"]
+    if change == "number":
+        licks[2, 0] += 1
+    elif change == "value":
+        licks[2, 1] = 4
+    else:
+        trials[1]["licks"] = np.concatenate([licks, licks[-1:]])
+    with pytest.raises(ConversionError, match="licks: row 1"):
+        _normalize(make_log([make_block(trials)]))

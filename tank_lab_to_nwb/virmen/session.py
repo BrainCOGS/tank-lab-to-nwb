@@ -5,7 +5,7 @@ raises. Nothing is cast later: the NWB writer receives arrays that already have 
 """
 
 import json
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass, field as dataclass_field, replace
 
 import numpy as np
 from ndx_tank_metadata.registry import Field
@@ -27,6 +27,12 @@ UNREGISTERED = "Not in the field registry; placed automatically by level and sha
 _UNSET_AS_ONE = {ANIMAL + "softwareParams", ANIMAL + "stimulationProtocol"}
 _CELL_STRUCTURES = {ANIMAL + "mainDrawMethod", ANIMAL + "warmupDrawMethod", TRIAL + "stimulusTable"}
 _RAW_CHOICES = {1: "L", 2: "R"}
+LICK_STATE = (
+    "The lick sensor, read once per ViRMEn iteration: 1 = lick, 0 = no lick. Each reading is at its own iteration's logged time. The log "
+    "saves a trial's readings after its end with the next trial, and only those the next trial didn't overwrite, so some iterations "
+    "between trials have no reading."
+)
+_PWM_HISTORIES = {TRIAL + "classHistory", TRIAL + "hitHistory"}
 
 
 class ConversionError(LossyConversionError):
@@ -51,7 +57,7 @@ class Series:
     timestamps: np.ndarray
     unit: str
     description: str
-    clock: str  # "frames" (position rows) or "all" (time rows, including the ITI)
+    clock: str  # "frames", "all" (including the ITI), or a series-specific clock
     container: str | None = None  # None, or the pynwb interface that holds this series
     spatial: bool = False
 
@@ -112,6 +118,19 @@ END_MISS_FOR_REVIEW = 1.0
 
 def _is_empty(value):
     return value is ABSENT or value is None or (isinstance(value, str) and value == "") or (isinstance(value, np.ndarray) and value.size == 0)
+
+
+def _surveyed_empty(field):
+    return field.notes.lower().startswith(("empty in every surveyed ", "empty in all ", "an empty struct in all "))
+
+
+def _has_content(value):
+    return not _is_empty(value) and (not isinstance(value, (dict, list)) or bool(value))
+
+
+def _is_probe_trial(trial):
+    flag = np.asarray(trial.get("isProbeTrial"))
+    return flag.size == 1 and flag.item() == 1
 
 
 def _ragged_index(lengths):
@@ -246,6 +265,8 @@ class _Normalizer:
         """(iteration, value) of a 2xN array, or None for a preallocated array nothing filled."""
         if _is_empty(cell):
             return np.zeros(0), np.zeros(0)
+        if not isinstance(cell, np.ndarray) or cell.ndim != 2 or cell.dtype.kind not in "fiub":
+            self.fail(field.path, "expected a numeric two-dimensional lick array", row)
         all_nan = cell.dtype.kind == "f" and bool(np.isnan(cell).all())
         if cell.shape[0] != 2:
             if not all_nan:
@@ -302,6 +323,8 @@ class _Normalizer:
         if field.transform == "per_lick":
             return self._per_lick_column(field, cells)
         if field.transform == "licks":
+            if field.path == TRIAL + "licks" and self._lick_states:
+                return []  # a state per iteration, written as the LickState series
             split = [self._split_licks(field, cell, row) for row, cell in enumerate(cells)]
             preallocated = any(part is None for part in split)
             split = [(np.zeros(0), np.zeros(0)) if part is None else part for part in split]
@@ -372,7 +395,11 @@ class _Normalizer:
         if field is None:
             self._place_unregistered(path, rows, name, columns, prefix)
         elif field.destination == "drop":
-            self.coverage.dropped[path] = field.notes
+            keep = _surveyed_empty(field) or (path in _PWM_HISTORIES and self._has_probe_trials)
+            if keep and any(_has_content(_resolve(row, name)) for row in rows):
+                self._place_unregistered(path, rows, name, columns, prefix, recovered=True)
+            else:
+                self.coverage.dropped[path] = field.notes
         elif field.destination == "structural":
             self.coverage.structural.append(path)
             if path == TRIAL.rstrip("."):  # the trial table accounts for its own fields
@@ -383,8 +410,11 @@ class _Normalizer:
                 if isinstance(value, dict):
                     members += [member for member in value if member not in members]
             for member in members:
-                if self.registry.get(f"{path}.{member}") is None:
+                child = self.registry.get(f"{path}.{member}")
+                if child is None:
                     self._unregistered_settings(f"{path}.{member}", prefix, rows, f"{name}.{member}")
+                elif child.destination == "drop" and _surveyed_empty(child):
+                    self._account_for(child.path, rows, f"{name}.{member}", columns, prefix)
 
     # ---- fields the registry doesn't know ----
 
@@ -401,8 +431,20 @@ class _Normalizer:
             return f"log.block({block_index + 1}).trial({trial_index + 1})"
         return f"log.block({row_index + 1})"
 
-    def _place_unregistered(self, path, rows, name, columns, prefix):
-        values = [row[name] for row in rows if name in row]
+    def _place_unregistered(self, path, rows, name, columns, prefix, recovered=False):
+        cells = [_resolve(row, name) for row in rows]
+        values = [value for value in cells if value is not ABSENT]
+        if recovered and prefix == TRIAL:
+            populated = [value for value in values if _has_content(value)]
+            if all(isinstance(value, np.ndarray) and value.ndim and value.dtype.kind in "fiub" for value in populated):
+                column = self._recovered_numeric(path, name, cells, populated)
+                if column is not None:
+                    columns.append(column)
+                    self.coverage.unregistered.append(path)
+                    self.coverage.written[path] = [name]
+                else:
+                    self._unregistered_settings(path, prefix, rows, name)
+                return
         numeric = all(isinstance(v, np.ndarray) and v.dtype.kind in "fiub" for v in values)
         complete = len(values) == len(rows)
         if complete and all(isinstance(v, str) for v in values):
@@ -421,9 +463,27 @@ class _Normalizer:
             self._unregistered_settings(path, prefix, rows, name)
             return
         self.coverage.unregistered.append(path)
-        new = self.columns_for(field, [row[name] for row in rows])
+        new = self.columns_for(field, cells)
         columns += new
         self.coverage.written[path] = [column.name for column in new]
+
+    def _recovered_numeric(self, path, name, cells, populated):
+        tails = {value.shape[1:] for value in populated}
+        if len(tails) > 1 and any(value.ndim != 2 for value in populated):
+            return None
+        dtype = np.result_type(*populated)
+        if dtype.kind == "f" and dtype.itemsize < 4:
+            dtype = np.dtype("float32")
+        arrays = [
+            coerce(value, dtype.name, file=self.file, field=path, row=row) if dtype.kind == "f" else value.astype(dtype)
+            for row, value in enumerate(cells) if _has_content(value)
+        ]
+        # Preserve channels for constant-width arrays and use a nested index for variable-width matrices.
+        outer = _ragged_index([len(value) if _has_content(value) else 0 for value in cells])
+        if len(tails) == 1:
+            return Column(name, dtype.name, UNREGISTERED, np.concatenate(arrays), outer)
+        inner = _ragged_index([array.shape[1] for array in arrays for _ in array])
+        return Column(name, dtype.name, UNREGISTERED, np.concatenate([array.ravel() for array in arrays]), inner, outer)
 
     @staticmethod
     def _frame_rows(row):
@@ -442,7 +502,12 @@ class _Normalizer:
                 self._walk_settings(item, path, f"{key}({index + 1})")
             return
         if field is not None and field.destination == "drop":
-            self.coverage.dropped[path] = field.notes
+            if _surveyed_empty(field) and _has_content(value):
+                self.coverage.dropped.pop(path, None)
+                self.coverage.unregistered.append(path)
+                self._add_setting(key, value, UNREGISTERED, path)
+            elif path not in self.coverage.unregistered:
+                self.coverage.dropped[path] = field.notes
             return
         if isinstance(value, dict):
             if field is not None and field.destination == "structural":
@@ -481,9 +546,9 @@ class _Normalizer:
 
     def attribute(self, field, value):
         """The typed value of an attribute, or ABSENT to leave it out."""
-        if value is ABSENT:
-            return ABSENT
-        if _is_empty(value) and (field.transform in ("empty_to_missing", "pad_pair") or (field.transform == "datevec" and not field.required)):
+        if _is_empty(value):
+            if field.required:
+                self.fail(field.path, "required attribute is missing or empty")
             return ABSENT
         if field.dtype == "isodatetime":
             return datevec_to_datetime(value)
@@ -512,6 +577,8 @@ class _Normalizer:
             if value is ABSENT and stored is not ABSENT:
                 self.coverage.omitted[field.path] = f"{field.name} is empty in this session."
             elif isinstance(value, str) and not value:
+                if field.required:
+                    self.fail(field.path, "required attribute is empty")
                 self.coverage.omitted[field.path] = f"{field.name} is empty text in this session."
             elif value is not ABSENT:
                 attributes[field.name] = value
@@ -533,6 +600,7 @@ class _Normalizer:
         self._trial_keys = [(b, t) for b, t, _ in trials]
         self._unregistered_series = []
         trial_rows = [trial for _, _, trial in trials]
+        self._has_probe_trials = any(_is_probe_trial(trial) for trial in trial_rows)
 
         clock = self._clock(blocks, session, start)
         offsets = clock.offsets
@@ -632,7 +700,47 @@ class _Normalizer:
             needs_review=SESSION_END in clock.anchors or (end_miss is not None and abs(end_miss) > END_MISS_FOR_REVIEW),
         )
 
+    def _doorstop_licks(self, rows):
+        """Per trial, the (iterations, lick states) of its own frames, or {} if no trial has the doorstop layout.
+
+        doorstop_track.m on 185F-Rig1 reads the lick sensor once per iteration into a buffer it clears when a trial ends, before
+        the time between trials runs. So a trial's saved array holds, in this order: the previous trial's last iteration, this
+        trial's iterations 1 to one less than its position rows, and whatever of the previous trial's time after its end this trial
+        didn't overwrite. With two columns, the first is the iteration number and has to say exactly that. Until April 2023 there
+        was one column, indexed by iteration: this trial's iterations, then the rest of the previous trial's up to its last.
+        """
+        path = TRIAL + "licks"
+        cells = [trial.get("licks", ABSENT) for trial in rows]
+        filled = [isinstance(c, np.ndarray) and c.ndim == 2 and c.size > 0 and c.dtype.kind in "fiub" and not np.isnan(c).all() for c in cells]
+        if not any(ok and cell.shape[0] != 2 for ok, cell in zip(filled, cells)):
+            return {}
+        found = {}
+        previous = own_before = 0  # the previous trial's logged iterations, and how many its own array held
+        for row, (trial, cell, ok) in enumerate(zip(rows, cells, filled)):
+            ticks, own = np.asarray(trial["time"]).size, max(len(trial["position"]) - 1, 0)
+            if ok:
+                state = cell[:, -1]
+                if cell.shape[1] not in (1, 2) or not np.isin(state, (0, 1)).all():
+                    self.fail(path, f"a {cell.shape} array holds real values, but not one lick state (0 or 1) per iteration", row)
+                numbered = cell.shape[1] == 2
+                # The buffer is new when ViRMEn starts, so a session's first trial, or the first after a restart, carries nothing over.
+                fresh = numbered and np.array_equal(cell[:, 0], np.arange(1, own + 1))
+                lead = int(numbered and row > 0 and not fresh)
+                rest = len(cell) - lead - own  # rows left of the previous trial
+                last = previous - lead
+                leftover = np.arange(last - rest + 1, last + 1)
+                expected = np.concatenate([[previous] * lead, np.arange(1, own + 1), leftover])
+                if rest < 0 or (rest and leftover[0] <= own_before) or (numbered and not np.array_equal(cell[:, 0], expected)):
+                    self.fail(path, f"its {len(cell)} lick states don't match this trial's {own + 1} position rows and the previous trial's {previous} iterations", row)
+                found.setdefault(row, []).append((np.arange(1, own + 1), state[lead : lead + own]))
+                if lead or rest:
+                    order = [*range(lead + own, len(cell)), *range(lead)]
+                    found.setdefault(row - 1, []).append((np.concatenate([leftover, [previous] * lead]).astype(int), state[order]))
+            previous, own_before = ticks, own if ok else 0
+        return {row: tuple(np.concatenate(part) for part in zip(*parts)) for row, parts in found.items()}
+
     def _trial_columns(self, trials, rows, offsets):
+        self._lick_states = self._doorstop_licks(rows)
         special = {TRIAL + "start"}
         columns = self.table(rows, TRIAL, "trial_column", special=special | {f"{TRIAL}stimulusTable.{n}" for n in ("Hits", "NTotal", "PostProb")})
         start_field = self.registry[TRIAL + "start"]
@@ -664,37 +772,81 @@ class _Normalizer:
             return [], None
         static_names = ("PairNum", "Prob", "Side", "Sa", "Sb")
         running_names = ("Hits", "NTotal", "PostProb")
-        positions = {name: position for position, name in enumerate(static_names + running_names)}
+        probe_names = ("NTotal", "NLeft", "NRight")
         by_field = {name: self.registry[f"{TRIAL}stimulusTable.{name}"] for name in static_names + running_names}
-        static_rows, block_of_row, first_row_of_block, seen = [], [], {}, {}
-        region, running = [], {name: [] for name in running_names}
+        static_rows, block_of_row, probe_of_row, first_row, seen = [], [], [], {}, {}
+        region, running, probe_running = [], {name: [] for name in running_names}, {name: [] for name in probe_names}
+        has_probes = any(not _is_empty(trial.get("probeTable", ABSENT)) for _, _, trial in trials)
+
         for row, (block_index, _, trial) in enumerate(trials):
-            table = trial["stimulusTable"]
-            static = [[table[r, positions[name]] for name in static_names] for r in range(table.shape[0])]
-            signature = repr(static)
-            if block_index not in seen:
-                seen[block_index] = signature
-                first_row_of_block[block_index] = len(static_rows)
-                static_rows += static
-                block_of_row += [block_index + 1] * len(static)
-            elif seen[block_index] != signature:
-                self.fail(TRIAL + "stimulusTable", "its static columns changed within a block", row)
-            pair = float(trial["pairNum"].item())
-            numbers = [float(np.asarray(entry[0]).item()) for entry in static]
-            if pair not in numbers:
-                self.fail(TRIAL + "pairNum", f"{pair} is not in the stimulus table", row)
-            region.append(first_row_of_block[block_index] + numbers.index(pair))
-            for name in running_names:
-                running[name].append(np.concatenate([np.asarray(table[r, positions[name]]).ravel() for r in range(table.shape[0])]))
+            probe_path = TRIAL + "isProbeTrial"
+            flag = trial.get("isProbeTrial", ABSENT)
+            if not _is_empty(flag) and (np.asarray(flag).size != 1 or np.asarray(flag).item() not in (0, 1)):
+                self.fail(probe_path, "expected a boolean probe flag", row)
+            is_probe = _is_probe_trial(trial)
+            tables = (trial.get("stimulusTable", ABSENT), trial.get("probeTable", ABSENT))
+            for probe, table, values in ((False, tables[0], running), (True, tables[1], probe_running)):
+                path = TRIAL + ("probeTable" if probe else "stimulusTable")
+                if probe and _is_empty(table) and not is_probe:
+                    for samples in values.values():
+                        samples.append(np.zeros(0))
+                    continue
+                if not isinstance(table, np.ndarray) or table.ndim != 2 or table.shape[1] != 8 or not len(table):
+                    self.fail(path, "expected a nonempty eight-column pair table", row)
+                static = table[:, :5].tolist()
+                key = (block_index, probe)
+                signature = repr(static)
+                if key not in seen:
+                    seen[key] = signature
+                    first_row[key] = len(static_rows)
+                    static_rows.extend(static)
+                    block_of_row.extend([block_index + 1] * len(static))
+                    probe_of_row.extend([probe] * len(static))
+                elif seen[key] != signature:
+                    self.fail(path, "its static columns changed within a block", row)
+
+                if probe == is_probe:
+                    pair = float(trial["pairNum"].item())
+                    numbers = [float(np.asarray(entry[0]).item()) for entry in static]
+                    if numbers.count(pair) != 1:
+                        self.fail(TRIAL + "pairNum", f"{pair} must identify one row in {path}", row)
+                    pair_index = numbers.index(pair)
+                    cycles = [trial.get(name, ABSENT) for name in ("StartCycle", "EndCycle")]
+                    if has_probes or any(value is not ABSENT for value in cycles):
+                        linked = [np.asarray(value).item() for value in static[pair_index][3:5]]
+                        if any(_is_empty(value) or np.asarray(value).size != 1 for value in cycles) or [
+                            np.asarray(value).item() for value in cycles
+                        ] != linked:
+                            self.fail(path, f"pair {pair} Sa/Sb {linked} disagree with the trial's StartCycle/EndCycle", row)
+                    region.append(first_row[key] + pair_index)
+
+                for offset, samples in enumerate(values.values(), start=5):
+                    samples.append(np.concatenate([np.asarray(value).ravel() for value in table[:, offset]]))
+
         for name in running_names:
             trial_columns.append(self._ragged_column(by_field[name], name, running[name]))
             self.coverage.written[by_field[name].path] = [name]
+        if has_probes:
+            # In the probe table columns 6–8 are total, left and right counts.
+            for name, samples in probe_running.items():
+                path = f"{TRIAL}probeTable.{name}"
+                label = f"probe_{name}"
+                field = Field(path=path, destination="trial_column", name=label, dtype="int32", shape=(None,),
+                              description=f"Running {name} count for each row of this trial's probe table.")
+                trial_columns.append(self._ragged_column(field, label, samples))
+                self.coverage.written[path] = [label]
         columns = []
         block_field = self.registry["derived.stimulus_pairs.block"]
         columns.append(Column("block", "int32", block_field.doc, self.coerce(np.array(block_of_row), block_field)))
+        if has_probes:
+            columns.append(Column("is_probe", "bool", "Whether the pair is from the probe table.", np.array(probe_of_row, dtype=bool)))
         for position, name in enumerate(static_names):
             field = by_field[name]
             cells = [row[position] for row in static_rows]
+            if has_probes and name == "Side":
+                self.columns_for(field, [cell for cell, probe in zip(cells, probe_of_row) if not probe])
+                codes = {**field.codes, "A": "always reward", "N": "never reward"}
+                field = replace(field, codes=codes, description="Correct side or, for probe pairs, the logged reward scheme.")
             columns += self.columns_for(field, cells)
             self.coverage.written[field.path] = [name]
         region_field = self.registry["derived.trial.stimulus_pair"]
@@ -743,7 +895,10 @@ class _Normalizer:
                 if name == "rig":
                     for member, member_value in value.items():
                         first_value = first.get(member, ABSENT)
-                        destination = getattr(self.registry.get(RIG + member), "destination", None)
+                        rig_field = self.registry.get(RIG + member)
+                        destination = getattr(rig_field, "destination", None)
+                        if destination == "drop" and _surveyed_empty(rig_field):
+                            continue
                         if destination != "settings" and encode_setting(member_value) != encode_setting(first_value):
                             self._add_setting(f"log.version({number}).rig.{member}", member_value, "Differs from log.version(1).", RIG + member)
                 elif name not in ("mazes", "variables", "worlds") and encode_setting(value) != encode_setting(first):
@@ -811,6 +966,11 @@ class _Normalizer:
             data = stacked(field, None, by_frames)
             series.append(Series(name, data, frames, "n.a.", UNREGISTERED, "frames"))
             self.coverage.written[path] = [name]
+        if self._lick_states:
+            licks = [(all_stamps[row][iterations - 1], state) for row, (iterations, state) in sorted(self._lick_states.items())]
+            stamps, states = (np.concatenate(part) for part in zip(*licks))
+            series.append(Series("LickState", states.astype("int8"), stamps, "n.a.", LICK_STATE, "LickState"))
+            self.coverage.written[TRIAL + "licks"] = ["LickState"]
         return series
 
     def _frame_value(self, field, value, expected, row):
