@@ -13,10 +13,10 @@ from pynwb import NWBHDF5IO
 from pynwb.misc import Units
 from u19_alignment.ephys.pulses import pipeline_index_lag
 
-from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, RAW_VOLTAGE, Correction, record_corrections
+from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, Correction, record_corrections
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
 from .probe import add_probe_electrodes, probe_geometry, raw_channels
-from .raw_evidence import METHOD, check_raw_voltage
+from .raw_evidence import AGREES, CHECK_EVERY, DISAGREES, METHOD, check_raw_voltage
 from .sorting import read_sorting
 
 # Allen's term for the whole brain, the most these files can honestly claim; the pipeline's probe locations aren't used yet.
@@ -244,26 +244,38 @@ def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None, raw_volt
 
 
 def origin_corrections(evidence):
-    """What the raw voltage settled, or didn't, for the file."""
+    """What the raw voltage says for or against each probe, for the file. Provisional either way: the data's owner may know which file was sorted."""
     return [
-        Correction(f"{e.probe}'s sorting was taken as made from this recording because its spikes fit the raw voltage", f"{e.units} units, {e.spikes} spikes", f"{e.why}. {e.verdict}", RAW_VOLTAGE)
+        Correction(f"{e.probe}'s sorting was taken as made from this recording because its spikes fit the raw voltage", f"{e.units} units, {e.spikes} spikes", f"{e.why}. {e.verdict}. See processing/ecephys/raw_voltage_check_{e.probe}")
         if e.verdict.holds else
-        Correction(f"{e.probe}'s units were left out", f"{e.units} units, {e.spikes} spikes", f"{e.why}, and the raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}", RAW_VOLTAGE)
+        Correction(f"{e.probe}'s units were left out", f"{e.units} units, {e.spikes} spikes", f"{e.why}, and the raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}. See processing/ecephys/raw_voltage_check_{e.probe}")
         for e in evidence
     ]
 
 
-def _evidence_table(e):
-    w = e.verdict.windows
-    return _table(f"raw_voltage_check_{e.probe}", (
-        f"Does {e.probe}'s sorting belong to this recording? {'Yes' if e.verdict.holds else 'NOT SHOWN, so its units were left out'}. {METHOD} {e.verdict.limits} Sorter folder: {e.folder}."), [
+def _evidence_tables(e):
+    """The windows, and the short checks between them."""
+    w, c = e.verdict.windows, e.verdict.checks
+    about = f"Does {e.probe}'s sorting belong to this recording? {'Its spikes fit, so its units are here, provisionally' if e.verdict.holds else 'NOT SHOWN, so its units were left out'}."
+    yield _table(f"raw_voltage_check_{e.probe}", f"{about} {METHOD} {e.verdict.limits} Sorter folder: {e.folder}.", [
         ("start_sample", "First sample of the window in the AP file.", np.array([x.start for x in w])),
         ("stop_sample", "End of the window, not included.", np.array([x.stop for x in w])),
-        ("units_tested", "The window's largest units with enough spikes.", np.array([x.units for x in w])),
+        ("units_tested", "The window's largest independent units with enough spikes.", np.array([x.units for x in w])),
         ("units_at_spike_times", "Of those, units whose average peaks at their spike times.", np.array([x.found for x in w])),
         ("median_lag", "Median over units of where the average peaks, in samples after the spike time.", np.array([x.lag for x in w])),
         ("median_strength", "Median over units of the average at the spike times, in standard errors.", np.array([x.strength for x in w])),
+        ("spread", "Distance between the outermost units' sites, in um.", np.array([x.spread for x in w])),
     ])
+    if c:
+        yield _table(f"raw_voltage_stretches_{e.probe}", f"The short checks of raw_voltage_check_{e.probe}, one per {CHECK_EVERY:.0f} s of the AP file. Where `result` isn't 'at the spike times', nothing shows that the spikes there are at their own samples.", [
+            ("start_sample", "First sample of the check in the AP file.", np.array([x.start for x in c])),
+            ("stop_sample", "End of the check, not included.", np.array([x.stop for x in c])),
+            ("events", "Spikes used; those at the same moment count once.", np.array([x.events for x in c])),
+            ("strength", "The average at the spike times, in standard errors.", np.array([x.strength for x in c])),
+            ("best_lag", "Where the average is largest, in samples after the spike times.", np.array([x.lag for x in c])),
+            ("best_strength", "The average there.", np.array([x.best for x in c])),
+            ("result", f"At the spike times: {AGREES:.0f} standard errors or more there. NOT: {DISAGREES:.0f} or more elsewhere, and twice as much as there.", np.array([x.result for x in c], dtype=object)),
+        ])
 
 
 def cut_corrections(sync, prepared):
@@ -587,7 +599,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     record_corrections(nwbfile, [*cut_corrections(sync, prepared), *origin_corrections(evidence)])
     _add_ecephys_tables(nwbfile, sync, prepared)
     for found in evidence:
-        nwbfile.processing["ecephys"].add(_evidence_table(found))
+        for table in _evidence_tables(found):
+            nwbfile.processing["ecephys"].add(table)
     if companions:
         from .companions import add_companions
 
