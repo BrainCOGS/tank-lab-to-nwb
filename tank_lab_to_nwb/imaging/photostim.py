@@ -655,15 +655,20 @@ class TargetSelection:
         if not np.array_equal(first[plane] + roi + 1, s.roi_global):
             raise PhotostimError(f"the selection's global ROI numbers {list(s.roi_global)} don't follow from its planes and ROIs and the ROI counts {counts}")
         for p in range(n_planes):
-            number = np.zeros(counts[p], dtype="int32")
-            code = np.zeros(counts[p], dtype="int32")
+            # A ROI can be selected more than once (e.g. as a choice cell and again as early+memory): each is its own target.
             here = np.flatnonzero(plane == p)
-            number[roi[here]] = here + 1
-            code[roi[here]] = np.asarray(s.class_code)[here]
+            here = here[np.lexsort((here, roi[here]))]  # by ROI, then target number
+            number = (here + 1).astype("int32")
+            code = np.asarray(s.class_code)[here].astype("int32")
+            ends = np.searchsorted(roi[here], np.arange(counts[p]), side="right").astype("int32")
+            starts = np.r_[0, ends[:-1]]
             ps = segmentation[f"PlaneSegmentation{p}"]
-            ps.add_column("photostim_target", "Imaging-day photostim target number of this ROI (row of processing/photostim/target_selection, 1-based); 0: not selected.", data=number)
-            ps.add_column("photostim_target_class", "Class of the target this ROI was selected as (processing/photostim/target_selection.class_label); 0: not selected.", data=code)
-            self._written[f"processing/ophys/ImageSegmentation/PlaneSegmentation{p}"] = {"photostim_target": number, "photostim_target_class": code}
+            # Per-ROI arrays with index=True: hdmf refuses an explicit index over empty data (a plane with no target).
+            ps.add_column("photostim_targets", "Imaging-day photostim target numbers of this ROI (rows of processing/photostim/target_selection, 1-based), ascending; empty: not selected. A ROI selected for two classes has two targets.", data=[number[a:b] for a, b in zip(starts, ends)], index=True)
+            ps.add_column("photostim_target_classes", "Class codes of those targets, in the same order (processing/photostim/target_selection.class_label); empty: not selected.", data=[code[a:b] for a, b in zip(starts, ends)], index=True)
+            self._written[f"processing/ophys/ImageSegmentation/PlaneSegmentation{p}"] = {
+                "photostim_targets": number, "photostim_targets_index": ends, "photostim_target_classes": code, "photostim_target_classes_index": ends,
+            }
         columns = {
             "target": np.arange(1, plane.size + 1, dtype="int32"), "plane": plane.astype("int32"), "roi": roi.astype("int32"),
             "roi_global": np.asarray(s.roi_global, dtype="int32"), "class_code": np.asarray(s.class_code, dtype="int32"),
@@ -685,11 +690,14 @@ class TargetSelection:
             for key, expected in columns.items():
                 stored = file[f"{path}/{key}"]
                 stored = stored.asstr()[()] if stored.dtype.kind == "O" else stored[()]
-                if not np.array_equal(stored, np.asarray(expected)):
+                expected = np.asarray(expected)
+                if stored.shape != expected.shape or not np.array_equal(stored, expected):
                     raise RoundTripError(f"{path}: {key} differs from what was computed")
 
     def report(self):
-        return {"photostim_selection": dict(targets=int(len(self.selection.plane)))}
+        s = self.selection
+        rois = {(int(p), int(r)) for p, r in zip(s.plane, s.roi)}
+        return {"photostim_selection": dict(targets=int(len(s.plane)), rois=len(rois))}
 
 
 _DESCRIPTIONS = {

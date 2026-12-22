@@ -194,21 +194,43 @@ def test_without_targets_the_presentations_still_name_the_stimulus(tmp_path, log
 
 
 def test_imaging_day_marks_selected_rois_and_their_class(tmp_path, log, tiffs, run):
+    # The plane 1 ROI is selected twice, as targets 1 and 3 (a choice cell also picked as early+memory): both are kept.
     selection = Selection(
-        x_um=np.array([3.75, 15.0]), y_um=np.array([30.0, -7.5]), z_um=np.array([50.0, 10.0]),
-        plane=np.array([1, 0]), roi=np.array([0, 0]), roi_global=np.array([2, 1]), class_code=np.array([1, 6]),
+        x_um=np.array([3.75, 15.0, 3.75]), y_um=np.array([30.0, -7.5, 30.0]), z_um=np.array([50.0, 10.0, 50.0]),
+        plane=np.array([1, 0, 1]), roi=np.array([0, 0, 0]), roi_global=np.array([2, 1, 2]), class_code=np.array([1, 6, 5]),
         stimulation_sessions=["m0_20260715"], sources=[dict(role="selection", file="sel.mat", sha256="11", rule="rois_tostim_selection1")],
     )
-    _, path = _convert(tmp_path, log, tiffs, run, [TargetSelection(selection)])
+    session = TargetSelection(selection)
+    prepared, path = _convert(tmp_path, log, tiffs, run, [session])
     assert not validate(path=str(path))
     with h5py.File(path) as f:
         seg = f["processing/ophys/ImageSegmentation"]
-        np.testing.assert_array_equal(seg["PlaneSegmentation0/photostim_target"][()], [2])
-        np.testing.assert_array_equal(seg["PlaneSegmentation1/photostim_target"][()], [1])
-        np.testing.assert_array_equal(seg["PlaneSegmentation1/photostim_target_class"][()], [1])
+        for plane, targets_, classes in ((0, [2], [6]), (1, [1, 3], [1, 5])):
+            ps = seg[f"PlaneSegmentation{plane}"]
+            np.testing.assert_array_equal(ps["photostim_targets"][()], targets_)
+            np.testing.assert_array_equal(ps["photostim_targets_index"][()], [len(targets_)])
+            np.testing.assert_array_equal(ps["photostim_target_classes"][()], classes)
+            np.testing.assert_array_equal(ps["photostim_target_classes_index"][()], [len(classes)])
         table = f["processing/photostim/target_selection"]
-        np.testing.assert_array_equal(table["roi_global"][()], [2, 1])
-        assert list(table["class_label"].asstr()[()]) == [CLASS_LABELS[1], CLASS_LABELS[6]]
+        np.testing.assert_array_equal(table["roi_global"][()], [2, 1, 2])
+        assert list(table["class_label"].asstr()[()]) == [CLASS_LABELS[1], CLASS_LABELS[6], CLASS_LABELS[5]]
+        session.verify(f, prepared)
+    with h5py.File(path, "r+") as f:
+        f["processing/ophys/ImageSegmentation/PlaneSegmentation1/photostim_target_classes"][1] = 2
+    with h5py.File(path) as f, pytest.raises(RoundTripError, match="photostim_target_classes"):
+        session.verify(f, prepared)
+
+
+def test_imaging_day_unselected_rois_have_no_targets(tmp_path, log, tiffs, run):
+    selection = Selection(
+        x_um=np.array([15.0]), y_um=np.array([-7.5]), z_um=np.array([10.0]), plane=np.array([0]), roi=np.array([0]),
+        roi_global=np.array([1]), class_code=np.array([3]), stimulation_sessions=[], sources=[],
+    )
+    _, path = _convert(tmp_path, log, tiffs, run, [TargetSelection(selection)])
+    with h5py.File(path) as f:
+        ps = f["processing/ophys/ImageSegmentation/PlaneSegmentation1"]
+        assert ps["photostim_targets"].size == 0
+        np.testing.assert_array_equal(ps["photostim_targets_index"][()], [0])
 
 
 def test_imaging_day_selection_must_agree_with_the_roi_counts(tmp_path, log, tiffs, run):
