@@ -358,7 +358,7 @@ def alignment_rows(sync, prepared=()):
 GAP_METHOD = (
     "In a trial the pulse follows ViRMEn's logged time by a nearly constant delay, except that a stall after the logging holds it up. The recorded pulses are matched "
     "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost in complete trials, a pulse of odd length being where writes were held up. "
-    "An iteration left without a pulse is timed at its logged time plus its trial's usual delay, moved only as far as needed to stay strictly between its measured neighbours; a trial's first iteration "
+    "An iteration left without a pulse is timed at its logged time plus its trial's usual delay, plus how late the pulse is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours; a trial's first iteration "
     "is timed at the trial's own pulse, which the same call sends. Pulses are never moved."
 )
 
@@ -372,7 +372,7 @@ def _gap_rows(match):
         ("gaps.estimated", str(int(missing.sum())), "Iterations with no recorded pulse, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
         ("gaps.estimated_from_trial_pulse", str(int(match.from_trial_pulse.sum())), "Of those, a trial's first iteration, estimated at the trial's own pulse. In complete trials the two are 3.5 ms apart in the median and 7.6 ms in 99.9 %, in either order."),
         ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/100 as likely (uncertain in ephys_iteration_edges)."),
-        ("gaps.possible_error_ms", f"median {np.median(error[missing]) * 1e3:.1f}, largest {error[missing].max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges). It is largest before a ViRMEn stall, during which the lost pulse can have come at any time."),
+        ("gaps.possible_error_ms", f"median {np.median(error[missing]) * 1e3:.1f}, largest {error[missing].max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges). It is largest where ViRMEn stalled after the logging: then it is the range of the pulse's place after stalls of the same length."),
     ]
 
 

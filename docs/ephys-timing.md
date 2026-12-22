@@ -165,23 +165,24 @@ them. `nidaqPulseNewIteration.cpp` starts a thread per pulse, and all of them wr
 pulses overlap, and one that sets a line already high has no rise.
 
 `pulse_gaps.match_pulses` finds which iterations these are. In a trial the pulse follows ViRMEn's logged time by a nearly
-constant delay (99 % within 1.7 ms), except that a stall holds it up. The recorded pulses are matched to the logged
+constant delay (99 % within 1.7 ms), except that a stall holds it up, by much the same after every stall of the same length (half
+within 1 ms, 90 % within 9 ms, of the median of the 15 most alike in the session's complete trials). The recorded pulses are matched to the logged
 iterations in order, by an exact least-cost match whose costs are how often pulses are early, late or lost in complete
 trials. A pulse too long or cut short marks a hold-up. Then:
 
 - Every recorded pulse keeps its measured time. Trials whose pulses all match the log aren't touched. A trial can also have the
   right count and a gap, when it was given the next trial's first pulse; both trials are then matched again.
-- An iteration without a pulse gets its logged time plus its trial's usual delay, moved only as far as needed to stay
-  strictly between the measured pulses around it. A straight line between those would be wrong by the whole stall when
-  one of them was held up.
+- An iteration without a pulse gets its logged time plus its trial's usual delay, plus what stalls like the one after it
+  add, moved only as far as needed to stay strictly between the measured pulses around it. A straight line between those
+  would be off by most of a stall (340 ms after a reward).
 - A trial's first iteration gets the time of the trial's own pulse, which the same call sends. The two are about 3.5 ms
   apart, in either order, so no fixed offset does better.
 - The session is refused if a stretch lacks over 25 % of its pulses, if under 80 % of a trial's pulses are within 5 ms of
   the log, if a trial has pulses to spare, if no whole trial gives the usual delay, or if the recording ends too early.
 
 `ephys_iteration_edges` says of each iteration where its time comes from (`time_source`), whether another match is at least
-1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). A pulse lost during a stall can be off by the
-whole stall. The correction in the file lists the estimated iterations. NIDQ sessions are never estimated.
+1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). After a stall
+that is the range seen after stalls like it. The correction in the file lists the estimated iterations. NIDQ sessions are never estimated.
 
 ## Units only
 

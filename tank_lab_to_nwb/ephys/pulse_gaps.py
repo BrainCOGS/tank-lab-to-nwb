@@ -1,9 +1,10 @@
 """Which logged ViRMEn iterations have no pulse in a recording that lost some, and when they happened. numpy only.
 
 ViRMEn logs an iteration's time, then sends its pulse. On the lab's rigs the delay between the two is constant to a few
-ms within a trial, except when ViRMEn stalls after logging: then the pulse is late, by up to the whole stall. So once a
-trial's usual delay is known, a pulse says which iteration it belongs to: never a later one than the one just logged, and
-nearly always the one it follows by the usual delay.
+ms within a trial, except when ViRMEn stalls after logging: then the pulse is late, by up to the whole stall. How late is
+much the same after every stall of the same length, so the session's complete trials tell. Once that and a trial's usual
+delay are known, a pulse says which iteration it belongs to: never a later one than the one just logged, and nearly
+always the one it follows by the expected delay.
 
 Pulses are lost while the rig's writes to the line are held up. Each pulse is a thread of its own that sets the shared line
 high, waits 2 ms and sets it low; held-up pulses overlap, and one that sets a line already high has no rise. Of the gaps
@@ -27,6 +28,9 @@ ON_TIME = 0.003  # s: beyond this a pulse counts as late; 99 % of the others are
 # are stalls, which nearly always hold up the pulse. On a frame a late pulse is ever rarer the later it is.
 LATE = ((0.012, 0.32), (0.020, 0.0075), (0.040, 0.2), (0.080, 0.3), (np.inf, 0.98))
 LATE_SCALE = 3.6  # ms: on frames, 1 in 300 pulses are over 3 ms late, 1 in 2,500 over 10 ms, 1 in 40,000 over 18 ms
+STALL = 0.03  # s: a longer gap to the next logged iteration is a stall, and holds up the pulse
+LIKE_STALLS, LIKE_LENGTH, MIN_LIKE_STALLS = 15, 0.2, 5  # how many of the most similar stalls, within what share of the length
+LIKE_RANGE = 60  # the most similar stalls that bound the pulse's time
 OVERTAKEN_COST = 13.0  # a pulse later than the next iteration's: 1 in 20,000 frames, over tens of ms
 ODD = 0.2  # a pulse longer or shorter than usual by more than this share had its writes held up; 1 in 300 is
 HELD_COST = 3.0  # iterations lost while the pulse before was still high: 1 in 13 such pulses
@@ -92,21 +96,43 @@ def _usual_delays(logged, pulses, first, last, runs):
     return delays
 
 
-def _costs(offset, ahead):
+def _held_up(gaps, seen_gaps, seen_late):
+    """How late the pulse is when its iteration is followed by a gap of `gaps` s, from complete trials' (gap, lateness).
+
+    Returns (lateness, least, most) per gap, NaN for one that isn't a stall or has too few stalls like it.
+    """
+    out = np.full((3, gaps.size), np.nan)
+    order = np.argsort(seen_gaps)
+    seen_gaps, left = seen_gaps[order], (seen_gaps - seen_late)[order]  # the time left until the next iteration varies least
+    for i in np.flatnonzero(gaps > STALL):
+        like = np.flatnonzero(np.abs(seen_gaps - gaps[i]) <= LIKE_LENGTH * gaps[i])
+        if like.size >= MIN_LIKE_STALLS:
+            like = like[np.argsort(np.abs(seen_gaps[like] - gaps[i]), kind="stable")]
+            most, least = left[like[:LIKE_RANGE]].min(), left[like[:LIKE_RANGE]].max()
+            out[:, i] = gaps[i] - np.array([np.median(left[like[:LIKE_STALLS]]), least, most])
+    return np.maximum(out, 0.0)
+
+
+def _costs(offset, ahead, held):
     """Minus the log of how likely (per ms) a pulse is `offset` s after its iteration's usual time, when the next
-    iteration's usual time is `ahead` s after it."""
+    iteration's usual time is `ahead` s after it, and stalls like that hold it up by `held` s (NaN if not known)."""
     away, gap = np.abs(offset) * 1e3, np.clip(ahead, 0.001, 10.0) * 1e3
     on_time = np.minimum(0.3 + away / 0.3, 4.8 + 1.4 * away)  # 85 % within 0.5 ms, 98 % within 1, 1 in 6,000 over 3 early
     late = np.select([ahead <= limit for limit, _ in LATE], [share for _, share in LATE])
     after = np.where(ahead <= LATE[1][0], np.log(LATE_SCALE / late) + away / LATE_SCALE, np.log(gap / late))
+    # After a stall the pulse is within 1 ms of its place after stalls like it in half the cases, within 9 ms in 90 %.
+    missed = np.abs(offset - held) * 1e3
+    like = -np.log(0.3 * np.exp(-missed / 0.8) + 0.03 * np.exp(-missed / 6) + 0.05 / gap)
+    after = np.where(np.isnan(held), after, like)
+    on_time = np.where(np.isnan(held), on_time, np.inf)
     after = np.where(offset > ahead + ON_TIME, OVERTAKEN_COST, after)
-    return np.where(offset < -EARLY, np.inf, np.where(offset > 0, np.minimum(on_time, after), on_time))
+    return np.where(offset < -EARLY, np.inf, np.where((offset > 0) | ~np.isnan(held), np.minimum(on_time, after), on_time))
 
 
-def _assign(due, pulses, falls, width, trial_pulse, following):
+def _assign(due, held, pulses, falls, width, trial_pulse, following):
     """The least-cost iteration of every pulse, in order, and which others are within MARGIN: (iteration, possible).
 
-    `falls` is when each pulse ended, `width` how long pulses usually are, `trial_pulse` each first iteration's trial pulse (NaN for the others), and
+    `held` is how long the stall after each holds up its pulse (`_held_up`), `falls` when each pulse ended, `width` how long pulses usually are, `trial_pulse` each first iteration's trial pulse (NaN for the others), and
     `following` when the iteration after these is due.
     """
     n, n_missing = pulses.size, due.size - pulses.size
@@ -119,7 +145,7 @@ def _assign(due, pulses, falls, width, trial_pulse, following):
     first = first + np.where(offset > ahead[iteration] - FIRST_AHEAD, FIRST_NOT_AHEAD_COST, 0)
     is_first = ~np.isnan(trial_pulse)
     is_second = np.concatenate([[False], is_first[:-1]]) & ~is_first
-    other = _costs(offset, ahead[iteration])
+    other = _costs(offset, ahead[iteration], held[iteration])
     second = np.select([offset < -ON_TIME] + [offset <= limit for limit, _ in SECOND], [np.inf] + [cost for _, cost in SECOND], np.inf)
     other = np.where(is_second[iteration] & np.isfinite(second), second, other)
     cost = np.where(is_first[iteration], np.where(offset < -EARLY, np.inf, first), other)
@@ -191,6 +217,22 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
         at = slice(begins[t], begins[t + 1])
         pulse[at] = np.arange(first[t], last[t])
         seconds[at] = earliest[at] = latest[at] = pulses[first[t] : last[t]]
+    # Each iteration's gap to the next logged one, and how late its pulse was in the trials that need no matching. A
+    # trial's last iteration is followed by what happens between trials, so it is compared with other last ones.
+    gap = np.full(begins[-1], np.nan)
+    for t in range(len(logged)):
+        at = slice(begins[t], begins[t + 1])
+        gap[at] = np.diff(np.append(logged[t], logged[t + 1][0] if t + 1 < len(logged) and runs[t] == runs[t + 1] else np.nan))
+    late = seconds - np.concatenate(logged) - np.concatenate(delays)
+    is_last = np.zeros(begins[-1], dtype=bool)
+    is_last[begins[1:] - 1] = True
+    held = np.full((3, begins[-1]), np.nan)
+    after_first = np.ones(begins[-1], dtype=bool)
+    after_first[begins[:-1]] = False
+    for kind in (is_last, ~is_last & after_first):
+        seen = kind & np.isfinite(late) & (gap > STALL)
+        wanted = np.flatnonzero(kind & np.isnan(seconds))
+        held[:, wanted] = _held_up(gap[wanted], gap[seen], late[seen])
     # Neighbouring trials that are off are matched together, since a pulse at their boundary can be on the wrong side.
     off = np.flatnonzero(~fine)
     for group in np.split(off, np.flatnonzero(np.diff(off) > 1) + 1) if off.size else []:
@@ -213,7 +255,7 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
         trial_pulse = np.where(start, trial_pulses[trial], np.nan)
         for _ in range(3):
             due = times + delay
-            chosen, possible = _assign(due, pulses[mine], falls[mine], width, trial_pulse, following)
+            chosen, possible = _assign(due, held[0, begins[a] : begins[b + 1]], pulses[mine], falls[mine], width, trial_pulse, following)
             if chosen is None:
                 raise PulseGapError(f"{name}: no assignment of the pulses to the logged iterations keeps every pulse after its iteration was logged")
             # The trial's own pulses refine its delay.
@@ -229,7 +271,7 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
             if not on_time.size or on_time.mean() < MIN_ON_TIME_FRACTION:
                 raise PulseGapError(f"trial {t + 1}: only {on_time.mean() if on_time.size else 0:.0%} of its pulses follow the log within {EARLY * 1e3:.0f} ms")
         at = slice(begins[a], begins[b + 1])
-        found = _place(due, chosen, possible, pulses[mine], trial_pulse, following, end)
+        found = _place(due, held[:, at], chosen, possible, pulses[mine], trial_pulse, following, end)
         if isinstance(found, str):
             raise PulseGapError(f"{name}: {found}")
         index, seconds[at], earliest[at], latest[at], uncertain[at] = found
@@ -242,19 +284,23 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
     return PulseMatch(pulse, seconds, earliest, latest, uncertain, from_trial_pulse, [int(t) for t in off])
 
 
-def _place(due, chosen, possible, pulses, trial_pulse, following, end):
+def _place(due, held, chosen, possible, pulses, trial_pulse, following, end):
     """Times and bounds for one group's iterations: measured where a pulse was chosen, estimated elsewhere."""
     n = due.size
     index = np.full(n, -1, dtype=np.int64)
     index[chosen] = np.arange(chosen.size)
     missing = index < 0
     seconds = np.where(missing, np.nan, pulses[np.maximum(index, 0)])
-    # A pulse was sent after its iteration was logged and, barring a stall, before the next one was.
+    # A pulse was sent after its iteration was logged and, barring a hold-up, before the next one was. After a stall it
+    # comes within the range seen after stalls like it.
     earliest, latest = due - EARLY, np.append(due[1:], following if np.isfinite(following) else end) + ON_TIME
+    known = np.isfinite(held[0])
+    earliest[known], latest[known] = (due + held[1] - ON_TIME)[known], np.minimum(due + held[2] + ON_TIME, latest)[known]
     is_first = ~np.isnan(trial_pulse)
     earliest[is_first], latest[is_first] = trial_pulse[is_first] - FIRST_ERROR, trial_pulse[is_first] + FIRST_ERROR
-    # An estimate is the logged time plus the trial's usual delay; a trial's first iteration, whose own delay is longer
-    # and varies, is at its trial's pulse, which the same call sent.
+    # An estimate is the logged time plus the trial's usual delay, plus what stalls like the one after it add. A trial's
+    # first iteration, whose own delay is longer and varies, is at its trial's pulse, which the same call sent.
+    due = due + np.where(known, held[0], 0)
     guess = np.where(is_first, trial_pulse, due)
     gaps = np.flatnonzero(missing)
     for run in np.split(gaps, np.flatnonzero(np.diff(gaps) > 1) + 1) if gaps.size else []:
