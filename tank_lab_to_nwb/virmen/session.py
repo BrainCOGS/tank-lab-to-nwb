@@ -27,6 +27,7 @@ UNREGISTERED = "Not in the field registry; placed automatically by level and sha
 _UNSET_AS_ONE = {ANIMAL + "softwareParams", ANIMAL + "stimulationProtocol"}
 _CELL_STRUCTURES = {ANIMAL + "mainDrawMethod", ANIMAL + "warmupDrawMethod", TRIAL + "stimulusTable"}
 _RAW_CHOICES = {1: "L", 2: "R"}
+_PWM_HISTORIES = {TRIAL + "classHistory", TRIAL + "hitHistory"}
 
 
 class ConversionError(LossyConversionError):
@@ -120,6 +121,11 @@ def _surveyed_empty(field):
 
 def _has_content(value):
     return not _is_empty(value) and (not isinstance(value, (dict, list)) or bool(value))
+
+
+def _is_probe_trial(trial):
+    flag = np.asarray(trial.get("isProbeTrial"))
+    return flag.size == 1 and flag.item() == 1
 
 
 def _ragged_index(lengths):
@@ -380,7 +386,8 @@ class _Normalizer:
         if field is None:
             self._place_unregistered(path, rows, name, columns, prefix)
         elif field.destination == "drop":
-            if _surveyed_empty(field) and any(_has_content(_resolve(row, name)) for row in rows):
+            keep = _surveyed_empty(field) or (path in _PWM_HISTORIES and self._has_probe_trials)
+            if keep and any(_has_content(_resolve(row, name)) for row in rows):
                 self._place_unregistered(path, rows, name, columns, prefix, recovered=True)
             else:
                 self.coverage.dropped[path] = field.notes
@@ -582,6 +589,7 @@ class _Normalizer:
         self._trial_keys = [(b, t) for b, t, _ in trials]
         self._unregistered_series = []
         trial_rows = [trial for _, _, trial in trials]
+        self._has_probe_trials = any(_is_probe_trial(trial) for trial in trial_rows)
 
         clock = self._clock(blocks, session, start)
         offsets = clock.offsets
@@ -724,7 +732,7 @@ class _Normalizer:
             flag = trial.get("isProbeTrial", ABSENT)
             if not _is_empty(flag) and (np.asarray(flag).size != 1 or np.asarray(flag).item() not in (0, 1)):
                 self.fail(probe_path, "expected a boolean probe flag", row)
-            is_probe = not _is_empty(flag) and bool(np.asarray(flag).item())
+            is_probe = _is_probe_trial(trial)
             tables = (trial.get("stimulusTable", ABSENT), trial.get("probeTable", ABSENT))
             for probe, table, values in ((False, tables[0], running), (True, tables[1], probe_running)):
                 path = TRIAL + ("probeTable" if probe else "stimulusTable")

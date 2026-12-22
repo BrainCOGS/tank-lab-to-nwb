@@ -564,6 +564,19 @@ class TestStimulusPairs:
     def test_session_without_a_table_has_no_pairs(self):
         assert _normalize(make_log()).stimulus_pairs == []
 
+    def test_probe_history_is_kept_on_ordinary_and_probe_trials(self):
+        probe = _stimulus_table([[1, 1, "A", 6, 6, 2, 1, 1]])
+        trials = [
+            self._trial(1.0, 1, StartCycle=single(3), EndCycle=single(9), isProbeTrial=scalar(False),
+                        probeTable=probe, hitHistory=single(1), classHistory=single(1)),
+            self._trial(9.0, 1, StartCycle=single(6), EndCycle=single(6), isProbeTrial=scalar(True),
+                        probeTable=probe, hitHistory=single(1), classHistory=single(1)),
+        ]
+        session = _normalize(make_log([make_block(trials)]))
+        for name in ("classHistory", "hitHistory"):
+            assert _column(session.trials, name).data.tolist() == [[1.0], [1.0]]
+            assert f"log.block.trial.{name}" not in session.coverage.dropped
+
     def test_history_fields_are_dropped_and_reported(self):
         trial = self._trial(1.0, 1, hitHistory=np.array([[1.0]]), classHistory=np.array([[1.0]]), trialNum=single(1))
         session = _normalize(make_log([make_block(trial)]))
