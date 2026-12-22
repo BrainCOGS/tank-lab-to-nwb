@@ -40,16 +40,19 @@ arrays before conversion. The converter checks this by requiring the recorded fi
 ### Photostimulation power
 
 ScanImage records the beam power in percent only. To get mW, pass a `laser_power.LaserPower` per acquisition
-(`PhotostimSession(power=...)`, `NoTask(power=...)`) with the rig script's two numbers, a grade and, if there are any, the
-power-meter readings with their exact words, file and line:
+(`PhotostimSession(power=...)`, `NoTask(power=...)`) with the rig script's two numbers, the acquisition's stimulation path (such
+as the filters in it) and, if there are any, the power-meter readings with their date, path, exact words, file and line. The
+grade can't be given. It follows from the readings and the acquisition's date in the TIFF header:
 
-| Grade | Columns written |
-|---|---|
-| `measured that day` | `power_mw`, `power_mw_low`, `power_mw_high` (range of the readings that apply) |
-| `measured another day`, `script only` | `nominal_power_mw` |
+| Grade | When | Columns written |
+|---|---|---|
+| `measured that day` | A reading has the same date and path | `power_mw`, `power_mw_low`, `power_mw_high` (range of the readings that apply) |
+| `measured another day` | No reading has the same date | `nominal_power_mw` |
+| `measured on another path` | One has the same date, but another path, or a path isn't recorded | `nominal_power_mw` |
+| `script only` | There are no readings | `nominal_power_mw` |
 
-`power_evidence` repeats the grade on every row. A grade without its reading is refused, and so is a record whose numbers
-don't give the header's percentages. If the power was changed when the sequence restarted, `PowerChange` marks it: the header
+The TIFF header doesn't show the filters, so the path is only as good as the record. `power_evidence` repeats the grade on
+every row. A record whose numbers don't give the header's percentages is refused. If the power was changed when the sequence restarted, `PowerChange` marks it: the header
 only shows the first power, so `photostim_presentations` gets `power_percent_in_use` and `power_differs_from_header`.
 
 ## Alignment and what it means
@@ -107,6 +110,10 @@ Suite2p can read the TIFFs of several acquisitions in one run. When the given TI
 every other file has another acquisition's name, the converter keeps only this acquisition's frames of the traces and registration
 series. The frame mapping above is run on that stretch, so a wrong offset stops the conversion. ROIs, classification and summary
 images come from the whole run. The file's notes name the other TIFFs, and the archived source files are uncut.
+
+This also works for a run over split copies (`<stem>_ROI01_z01_<number>.tif`), whether the converter is given the original
+stack or the split files. Each name is resolved to its acquisition, file number, ROI and depth first. All files of a run must
+be of one ROI and depth.
 
 ## NWB representation and inventory
 
@@ -169,7 +176,8 @@ split copies carry the splitter's rounded times and its lag, which understates t
 mapping below: a run whose pixels weren't the clipped rows fails it.
 
 Refused, each with an error naming the folder: a plane folder whose `file_list` differs from the given TIFFs or their split
-copies, or mixes original and split names, or several ROIs or depths; a run over one split folder with more than one plane or
+copies, or mixes original and split names, or several ROIs or depths, or holds other acquisitions' files in any way but the
+one [above](#a-run-over-several-acquisitions); a run over one split folder with more than one plane or
 with `lines`; `lines` that aren't one block of rows equal to a ROI's; whole pages of a plane holding several ROIs; a folder
 number other than `iplane x nrois + iroi`; a plane folder missing from, or extra to, what its `db.npy` describes, or named
 `plane*` without a number; any field held by no folder or by two; the same or nested Suite2p folders given twice; split runs

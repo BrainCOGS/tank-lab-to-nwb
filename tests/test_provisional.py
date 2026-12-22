@@ -8,13 +8,14 @@ import numpy as np
 import pytest
 from pynwb import NWBHDF5IO, validate
 
-from tank_lab_to_nwb.corrections import AFTER_BEHAVIOR
+from tank_lab_to_nwb.corrections import AFTER_BEHAVIOR, read_corrections
 from tank_lab_to_nwb.ephys.companions import companions_of
 from tank_lab_to_nwb.ephys.convert import build_ephys_nwbfile
 from tank_lab_to_nwb.ephys.convert_session import convert, probe_cuts_of, session_parser
 from tank_lab_to_nwb.ephys.session import SessionSyncError, build_session_sync
 from tank_lab_to_nwb.imaging import convert_suite2p as cli
 from tank_lab_to_nwb.imaging.convert import prepare_session
+from tank_lab_to_nwb.imaging.convert import convert_session
 from tank_lab_to_nwb.imaging.convert_timing import convert_timing
 from tank_lab_to_nwb.imaging.suite2p import convert_suite2p
 from tank_lab_to_nwb.imaging.suite2p_mat import load_mark_export
@@ -430,7 +431,7 @@ def test_float64_mask_weights_are_rounded_when_asked(tmp_path, log, tiffs, run, 
     assert table["status"].tolist() == ["provisional"]
 
 
-@pytest.mark.parametrize("kind", ["suite2p", "timing"])
+@pytest.mark.parametrize("kind", ["suite2p", "timing", "raw"])
 def test_a_correction_of_the_log_and_one_of_the_images_share_the_notes(tmp_path, log, tiffs, run, monkeypatch, kind):
     del log["numTrials"], log["numTrialsTry"]
     (block,) = log["block"]
@@ -441,11 +442,19 @@ def test_a_correction_of_the_log_and_one_of_the_images_share_the_notes(tmp_path,
         output = cli.convert("session.mat", run, tmp_path / "out", tiffs, round_masks=True)
     else:
         output = tmp_path / "times.nwb"
-        convert_timing(log, tiffs, output, file="session.mat")
+        (convert_timing if kind == "timing" else convert_session)(log, tiffs, output, file="session.mat")
     notes, table = _notes(output)
-    assert "numTrials" in notes and ("Companion to the raw TIFF" if kind == "suite2p" else "no imaging data") in notes
+    assert "numTrials" in notes and {"suite2p": "Companion to the raw TIFF", "timing": "no imaging data", "raw": ""}[kind] in notes
     assert ("mask weights" in notes) == (kind == "suite2p")
     assert table["status"].tolist() == ["provisional"] * (2 if kind == "suite2p" else 1)
+    with h5py.File(output) as file:
+        assert json.loads(output.with_suffix(".report.json").read_text())["corrections"] == read_corrections(file)
+
+
+@pytest.mark.parametrize("convert", [convert_timing, convert_session])
+def test_the_report_has_no_corrections_when_there_were_none(tmp_path, log, tiffs, convert):
+    convert(log, tiffs, tmp_path / "times.nwb", file="session.mat")
+    assert "corrections" not in json.loads((tmp_path / "times.report.json").read_text())
 
 
 def test_rounding_past_float32s_precision_is_refused(tmp_path, log, tiffs, run, monkeypatch):

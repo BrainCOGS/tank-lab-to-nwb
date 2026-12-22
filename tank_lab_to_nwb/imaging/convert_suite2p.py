@@ -71,10 +71,9 @@ def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=F
             }
             suffix = field.removeprefix("Plane")
             roi_counts[field] = len(ophys[f"ImageSegmentation/PlaneSegmentation{suffix}/id"])
-    report = dict(
-        **conversion_report(prepared),
+    report = conversion_report(prepared) | dict(
         companion=companion,
-        **({"corrections": corrections} if corrections else {}),
+        **({"corrections": corrections} if corrections else {}),  # the log's and the Suite2p ones, as the file has them
         combined=combined if len(roots) > 1 else combined["."],
         artifacts=artifact_inventory(roots),
         fields=fields,

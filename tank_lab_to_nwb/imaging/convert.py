@@ -1,7 +1,7 @@
 """Write raw two-photon TIFFs and their ViRMEn log to one NWB file, on one clock. Nothing here uploads."""
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -421,11 +421,14 @@ def build_imaging_nwbfile(prepared, metadata=None, imaging=None, max_frames_per_
     return nwbfile
 
 
-def convert_session(log, tiff_paths, nwbfile_path, file=None, metadata=None, imaging=None, max_frames_per_plane=None, verify=True, allow_incomplete=False):
-    """Convert one session, check it against the sources unless told not to, and write its report beside it. Returns what was prepared."""
+def convert_session(log, tiff_paths, nwbfile_path, file=None, metadata=None, imaging=None, max_frames_per_plane=None, verify=True, allow_incomplete=False, packet_range=None):
+    """Convert one session, check it against the sources unless told not to, and write its report beside it. Returns what was prepared.
+
+    `packet_range` aligns on some of the I2C packets only; see imaging.alignment.align.
+    """
     if max_frames_per_plane is not None and max_frames_per_plane < 1:
         raise ValueError(f"max_frames_per_plane must be at least 1, got {max_frames_per_plane}")
-    prepared = prepare_session(log, tiff_paths, file=file, allow_incomplete=allow_incomplete)
+    prepared = prepare_session(log, tiff_paths, file=file, allow_incomplete=allow_incomplete, packet_range=packet_range)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(build_imaging_nwbfile(prepared, metadata, imaging, max_frames_per_plane))
     if verify:
@@ -440,9 +443,14 @@ def alignment_summary(prepared):
 
 
 def conversion_report(prepared):
-    """The alignment and what happened to every log field. The trial in progress counts as dropped unless it was written."""
+    """The alignment, what happened to every log field, and the log's corrections if any, as the file's table has them.
+
+    The trial in progress counts as dropped unless it was written.
+    """
     report = dict(alignment=alignment_summary(prepared), coverage=prepared.session.coverage.as_dict(), sentinels=SENTINELS)
     if prepared.in_progress:
         report["coverage"]["dropped"].pop("log.currentTrial", None)
         report["coverage"]["dropped"].pop("log.currentIt", None)
+    if prepared.session.corrections:
+        report["corrections"] = [asdict(correction) for correction in prepared.session.corrections]
     return report

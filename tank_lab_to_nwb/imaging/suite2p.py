@@ -241,7 +241,7 @@ def _split_names(names):
         raise ValueError("it read original and split files together")
     keys = {(m["stem"], int(m["roi"]), int(m["depth"])) for m in matches}
     if len(keys) != 1:
-        raise ValueError(f"it read split files of several ROIs or depths: {sorted(keys)}")
+        raise ValueError(f"it read split files of several ROIs, depths or acquisitions: {sorted(keys)}")
     stem, roi, depth = keys.pop()
     return stem, roi, depth, [int(m["number"]) for m in matches]
 
@@ -305,22 +305,37 @@ def _field_for(where, number, db, acquisition):
     return on_plane[0], False
 
 
+def _resolve_name(name):
+    """(acquisition stem, file number, (ROI, depth) of a split copy or None for an original) of a TIFF name, or None."""
+    if match := _SPLIT_NAME.match(name):
+        return match["stem"], int(match["number"]), (int(match["roi"]), int(match["depth"]))
+    match = _FILE_NAME.match(name)
+    return match and (match["stem"], int(match["number"]), None)
+
+
 def _cut_to_acquisition(meta, acquisition, where):
     """(meta, start, run_frames) of one plane folder, with db and registration cut to this acquisition's files.
 
     Suite2p can read several acquisitions in one run, one after the other. The files given must be one unbroken stretch of
-    its list, and every other file must belong to another acquisition. Anything else is left as it is, for the caller to
-    refuse. The frame mapping still has to prove the frames.
+    its list, and every other file must belong to another acquisition. A run may instead have read the lab's split copies,
+    all of one ROI and depth: each stands for the given original of its stem and number. Anything else is left as it is,
+    for the caller to refuse. The frame mapping still has to prove the frames.
     """
-    db, given = meta["db"], [file.name for file in acquisition.files]
-    names = _tiff_basenames(db)
-    if len(names) <= len(given) or given[0] not in names:
+    db = meta["db"]
+    names = [_resolve_name(name) for name in _tiff_basenames(db)]
+    given = [_resolve_name(file.name) for file in acquisition.files]
+    if None in names or None in given or len({field for *_, field in names}) != 1:
+        return meta, 0, None
+    field = names[0][2]
+    if acquisition.source == SPLIT_SOURCE:
+        given = [name for name in given if name[2] == field]  # the other fields' copies are in other runs
+    elif field is not None:
+        given = [(stem, number, field) for stem, number, _ in given]
+    if not given or len(names) <= len(given) or given[0] not in names:
         return meta, 0, None
     first = names.index(given[0])
     last = first + len(given)
-    others = [_FILE_NAME.match(name) for name in names[:first] + names[last:]]
-    stem = _FILE_NAME.match(given[0])
-    if names[first:last] != given or stem is None or any(other is None or other["stem"] == stem["stem"] for other in others):
+    if names[first:last] != given or given[0][0] in {stem for stem, *_ in names[:first] + names[last:]}:
         return meta, 0, None
     counts = np.asarray(db["frames_per_file"], dtype="int64")
     total = int(db["nframes"])
@@ -690,7 +705,8 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     elsewhere = max((data["source"].run_frames or 0) - data["source"].field.frame_indices.size for data in planes) if not is_mat else 0
     if elsewhere > 0:
         read = _tiff_basenames(read_plane(planes[0]["source"].folder)["db"])
-        others = [name for name in read if name not in {file.name for file in prepared.acquisition.files}]
+        own = {_resolve_name(file.name)[0] for file in prepared.acquisition.files}
+        others = [name for name in read if _resolve_name(name)[0] not in own]
         notes += (
             f" The Suite2p run also read {len(others)} TIFFs of other acquisitions ({', '.join(others[:3])}{', ...' if len(others) > 3 else ''}). "
             "The traces and registration series here hold only this acquisition's frames. ROIs, classification and summary images come from the whole run, "
