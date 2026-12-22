@@ -130,12 +130,19 @@ def check_sample_origin(sorted_probe, stream):
         told = f"{bounds[0]} samples" if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]} samples"
         raise SampleOriginError(f"{sorted_probe.folder}: the sorter read {told}, but {stream.bin_path.name} has {stream.n_samples}. A trimmed or concatenated input moves sample 0, and nothing here says by how much.")
     last = max((int(train[-1]) for train in sorted_probe.spike_samples if train.size), default=0)
+    past = ""
     if last >= stream.n_samples:
-        raise SampleOriginError(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples)")
+        over, allowed = last - (stream.n_samples - 1), sorted_probe.padded_end_samples
+        if allowed is None or over > allowed:
+            limit = "" if allowed is None else f"; Kilosort 4 can time a spike at most nt0min = {allowed} samples past the end"
+            raise SampleOriginError(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples){limit}")
+        n_past = sum(int(np.count_nonzero(train >= stream.n_samples)) for train in sorted_probe.spike_samples)
+        past = (f"; {n_past} spike{'s' if n_past != 1 else ''} up to {over} samples past the end of the file kept as sorted: Kilosort 4 fills its last "
+                f"batch by holding the last sample and times a spike at its template's trough, nt0min = {allowed} samples into a template that starts in the file")
     if bounds is None:
-        return f"{origin}; nothing records how many samples were sorted"
+        return f"{origin}; nothing records how many samples were sorted{past}"
     exact = "exactly" if bounds[0] == bounds[1] else f"within one batch ({bounds[0]} to {bounds[1]})"
-    return f"{origin}; the sorter read {exact} as many samples as {stream.bin_path.name} has ({stream.n_samples})"
+    return f"{origin}; the sorter read {exact} as many samples as {stream.bin_path.name} has ({stream.n_samples}){past}"
 
 
 def probe_spike_times(folder, to_seconds):
