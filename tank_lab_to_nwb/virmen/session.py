@@ -5,7 +5,7 @@ raises. Nothing is cast later: the NWB writer receives arrays that already have 
 """
 
 import json
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass, field as dataclass_field, replace
 
 import numpy as np
 from ndx_tank_metadata.registry import Field
@@ -664,37 +664,81 @@ class _Normalizer:
             return [], None
         static_names = ("PairNum", "Prob", "Side", "Sa", "Sb")
         running_names = ("Hits", "NTotal", "PostProb")
-        positions = {name: position for position, name in enumerate(static_names + running_names)}
+        probe_names = ("NTotal", "NLeft", "NRight")
         by_field = {name: self.registry[f"{TRIAL}stimulusTable.{name}"] for name in static_names + running_names}
-        static_rows, block_of_row, first_row_of_block, seen = [], [], {}, {}
-        region, running = [], {name: [] for name in running_names}
+        static_rows, block_of_row, probe_of_row, first_row, seen = [], [], [], {}, {}
+        region, running, probe_running = [], {name: [] for name in running_names}, {name: [] for name in probe_names}
+        has_probes = any(not _is_empty(trial.get("probeTable", ABSENT)) for _, _, trial in trials)
+
         for row, (block_index, _, trial) in enumerate(trials):
-            table = trial["stimulusTable"]
-            static = [[table[r, positions[name]] for name in static_names] for r in range(table.shape[0])]
-            signature = repr(static)
-            if block_index not in seen:
-                seen[block_index] = signature
-                first_row_of_block[block_index] = len(static_rows)
-                static_rows += static
-                block_of_row += [block_index + 1] * len(static)
-            elif seen[block_index] != signature:
-                self.fail(TRIAL + "stimulusTable", "its static columns changed within a block", row)
-            pair = float(trial["pairNum"].item())
-            numbers = [float(np.asarray(entry[0]).item()) for entry in static]
-            if pair not in numbers:
-                self.fail(TRIAL + "pairNum", f"{pair} is not in the stimulus table", row)
-            region.append(first_row_of_block[block_index] + numbers.index(pair))
-            for name in running_names:
-                running[name].append(np.concatenate([np.asarray(table[r, positions[name]]).ravel() for r in range(table.shape[0])]))
+            probe_path = TRIAL + "isProbeTrial"
+            flag = trial.get("isProbeTrial", ABSENT)
+            if not _is_empty(flag) and (np.asarray(flag).size != 1 or np.asarray(flag).item() not in (0, 1)):
+                self.fail(probe_path, "expected a boolean probe flag", row)
+            is_probe = not _is_empty(flag) and bool(np.asarray(flag).item())
+            tables = (trial.get("stimulusTable", ABSENT), trial.get("probeTable", ABSENT))
+            for probe, table, values in ((False, tables[0], running), (True, tables[1], probe_running)):
+                path = TRIAL + ("probeTable" if probe else "stimulusTable")
+                if probe and _is_empty(table) and not is_probe:
+                    for samples in values.values():
+                        samples.append(np.zeros(0))
+                    continue
+                if not isinstance(table, np.ndarray) or table.ndim != 2 or table.shape[1] != 8 or not len(table):
+                    self.fail(path, "expected a nonempty eight-column pair table", row)
+                static = table[:, :5].tolist()
+                key = (block_index, probe)
+                signature = repr(static)
+                if key not in seen:
+                    seen[key] = signature
+                    first_row[key] = len(static_rows)
+                    static_rows.extend(static)
+                    block_of_row.extend([block_index + 1] * len(static))
+                    probe_of_row.extend([probe] * len(static))
+                elif seen[key] != signature:
+                    self.fail(path, "its static columns changed within a block", row)
+
+                if probe == is_probe:
+                    pair = float(trial["pairNum"].item())
+                    numbers = [float(np.asarray(entry[0]).item()) for entry in static]
+                    if numbers.count(pair) != 1:
+                        self.fail(TRIAL + "pairNum", f"{pair} must identify one row in {path}", row)
+                    pair_index = numbers.index(pair)
+                    cycles = [trial.get(name, ABSENT) for name in ("StartCycle", "EndCycle")]
+                    if has_probes or any(value is not ABSENT for value in cycles):
+                        linked = [np.asarray(value).item() for value in static[pair_index][3:5]]
+                        if any(_is_empty(value) or np.asarray(value).size != 1 for value in cycles) or [
+                            np.asarray(value).item() for value in cycles
+                        ] != linked:
+                            self.fail(path, f"pair {pair} Sa/Sb {linked} disagree with the trial's StartCycle/EndCycle", row)
+                    region.append(first_row[key] + pair_index)
+
+                for offset, samples in enumerate(values.values(), start=5):
+                    samples.append(np.concatenate([np.asarray(value).ravel() for value in table[:, offset]]))
+
         for name in running_names:
             trial_columns.append(self._ragged_column(by_field[name], name, running[name]))
             self.coverage.written[by_field[name].path] = [name]
+        if has_probes:
+            # In the probe table columns 6–8 are total, left and right counts.
+            for name, samples in probe_running.items():
+                path = f"{TRIAL}probeTable.{name}"
+                label = f"probe_{name}"
+                field = Field(path=path, destination="trial_column", name=label, dtype="int32", shape=(None,),
+                              description=f"Running {name} count for each row of this trial's probe table.")
+                trial_columns.append(self._ragged_column(field, label, samples))
+                self.coverage.written[path] = [label]
         columns = []
         block_field = self.registry["derived.stimulus_pairs.block"]
         columns.append(Column("block", "int32", block_field.doc, self.coerce(np.array(block_of_row), block_field)))
+        if has_probes:
+            columns.append(Column("is_probe", "bool", "Whether the pair is from the probe table.", np.array(probe_of_row, dtype=bool)))
         for position, name in enumerate(static_names):
             field = by_field[name]
             cells = [row[position] for row in static_rows]
+            if has_probes and name == "Side":
+                self.columns_for(field, [cell for cell, probe in zip(cells, probe_of_row) if not probe])
+                codes = {**field.codes, "A": "always reward", "N": "never reward"}
+                field = replace(field, codes=codes, description="Correct side or, for probe pairs, the logged reward scheme.")
             columns += self.columns_for(field, cells)
             self.coverage.written[field.path] = [name]
         region_field = self.registry["derived.trial.stimulus_pair"]

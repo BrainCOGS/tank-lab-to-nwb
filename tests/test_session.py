@@ -537,6 +537,30 @@ class TestStimulusPairs:
         with pytest.raises(ConversionError, match="pairNum"):
             _normalize(make_log([make_block(self._trial(1.0, 3))]))
 
+    def test_probe_pair_uses_separate_table_and_keeps_both_running_counts(self):
+        probe = _stimulus_table([[1, 1, "A", 6, 6, 2, 1, 1]])
+        trials = [
+            self._trial(1.0, 1, StartCycle=single(3), EndCycle=single(9),
+                        isProbeTrial=scalar(False), probeTable=probe),
+            self._trial(9.0, 1, StartCycle=single(6), EndCycle=single(6),
+                        isProbeTrial=scalar(True), probeTable=probe),
+        ]
+        session = _normalize(make_log([make_block(trials)]))
+        assert _column(session.stimulus_pairs, "is_probe").data.tolist() == [False, False, True]
+        assert _column(session.stimulus_pairs, "Side").data.tolist() == ["L", "R", "A"]
+        assert _column(session.trials, "stimulus_pair").data.tolist() == [0, 2]
+        assert _column(session.trials, "NTotal").data.tolist() == [1, 0, 1, 0]
+        assert _column(session.trials, "probe_NTotal").data.tolist() == [2, 2]
+        assert _column(session.trials, "probe_NLeft").data.tolist() == [1, 1]
+        assert _column(session.trials, "probe_NRight").data.tolist() == [1, 1]
+
+    def test_probe_pair_with_contradictory_cycles_is_refused(self):
+        probe = _stimulus_table([[1, 1, "L", 6, 6, 2, 1, 1]])
+        trial = self._trial(1.0, 1, StartCycle=single(3), EndCycle=single(9),
+                            isProbeTrial=scalar(True), probeTable=probe)
+        with pytest.raises(ConversionError, match="row 0: .*Sa/Sb"):
+            _normalize(make_log([make_block(trial)]))
+
     def test_session_without_a_table_has_no_pairs(self):
         assert _normalize(make_log()).stimulus_pairs == []
 
