@@ -868,6 +868,8 @@ class TestNeverRunTrials:
         session = _normalize(log)
         assert len(_column(session.trials, "start_time").data) == 2
         assert any("3 trial slots" in reason for reason in session.coverage.dropped.values())
+        # They hold no data, so nobody has to confirm this.
+        assert [c.status for c in session.corrections] == ["accepted: it holds no data"]
         # The ephys pulse matching counts the same trials.
         from tank_lab_to_nwb.ephys.session import saved_trials
 

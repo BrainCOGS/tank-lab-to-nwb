@@ -12,6 +12,7 @@ TABLE = "provisional_corrections"
 PROVISIONAL = "provisional"
 # Behavior sets the end of a session, so what is left out after it needs no confirmation.
 AFTER_BEHAVIOR = "accepted: after the end of behavior"
+NO_DATA = "accepted: it holds no data"
 MEANINGS = {
     "what": "What was changed.",
     "count": "How many source values it changed or left out.",

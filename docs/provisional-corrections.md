@@ -36,4 +36,4 @@ Each correction is one line in `NWBFile.notes`, starting with `PROVISIONAL CORRE
 `CORRECTION` if not, and one row of the
 `provisional_corrections` table in scratch, with `what`, `count`, `why` and `status`. The conversion report repeats the rows
 under `corrections`. A cut probe also has `imec<N>.cut_sample` and `imec<N>.cut_reason` in `ephys_sync_alignment`. Trial
-slots that never ran, which the converter always leaves out, are recorded the same way.
+slots that never ran, which the converter always leaves out, are recorded the same way, as `accepted: it holds no data`.

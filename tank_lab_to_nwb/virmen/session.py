@@ -10,7 +10,7 @@ from dataclasses import dataclass, field as dataclass_field, replace
 import numpy as np
 from ndx_tank_metadata.registry import Field
 
-from ..corrections import Correction
+from ..corrections import NO_DATA, Correction
 from .coerce import LossyConversionError, coerce
 from .loader import Enum, FunctionHandle, drop_never_run_trials, records
 from .registry import converter_registry
@@ -1035,7 +1035,7 @@ def normalize_log(log, file, registry=None, round_float32=None):
         )
     session = normalizer.normalize()
     session.corrections += [
-        Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice")
+        Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice", NO_DATA)
         for block, (first, last) in never_run.items()
     ]
     return session
