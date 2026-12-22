@@ -479,6 +479,25 @@ def test_no_interior_gap_when_nothing_lies_between_packets(tmp_path, packets):
     assert alignment.packet_gaps(read_acquisition(paths)).size == 0
 
 
+def _with_zero_packet(tmp_path, log, frame):
+    packets = _frame_packets(log, 801)
+    packets[frame] = [((frame - 1) * FRAME_PERIOD, (0, 0, 0))]
+    return read_acquisition(write_acquisition(tmp_path, 801, frames_per_file=300, packets=packets))
+
+
+def test_a_zero_packet_before_the_first_trial_changes_nothing_but_its_own_row(tmp_path, log, tiffs):
+    (tmp_path / "zero").mkdir()
+    plain = alignment.align(read_acquisition(tiffs), log)
+    found = alignment.align(_with_zero_packet(tmp_path / "zero", log, 1), log)
+    np.testing.assert_array_equal(found.frame_times.times, plain.frame_times.times)
+    np.testing.assert_array_equal(found.packet_elapsed, plain.packet_elapsed)
+
+
+def test_a_zero_packet_during_the_session_is_still_refused(tmp_path, log):
+    with pytest.raises(alignment.AlignmentError, match="no logged iteration for I2C packet"):
+        alignment.align(_with_zero_packet(tmp_path, log, 750), log)
+
+
 def test_short_stretches_without_packets_are_not_counted(written):
     values = _alignment(written[1])
     assert values["labels.gaps_over_2s"] == "0"
