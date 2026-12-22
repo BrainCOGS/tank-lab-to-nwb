@@ -729,6 +729,13 @@ class TestSettings:
         session = _normalize(make_log(version=[first, second]))
         assert session.rig["squal"] == 88.0
 
+    def test_changed_mazes_cannot_be_assigned_using_the_reset_version_index(self):
+        log = make_log()
+        changed = make_version(mazes=[make_maze(world=scalar(4))])
+        log["version"] = [log["version"], changed]
+        with pytest.raises(ConversionError, match=r"log.version\(2\).mazes.*versionIndex.*reset to 1"):
+            _normalize(log)
+
     def test_later_version_with_a_different_world_fails(self):
         with pytest.raises(ConversionError, match="log.version"):
             _normalize(make_log(version=[make_version(), make_version(name="other")]))

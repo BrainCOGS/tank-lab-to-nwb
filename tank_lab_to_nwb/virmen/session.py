@@ -961,7 +961,11 @@ class _Normalizer:
                 elif name not in ("mazes", "variables", "worlds") and encode_setting(value) != encode_setting(first):
                     self.fail(f"log.version({number}).{name}", "differs from log.version(1), which the file can't represent")
                 elif name == "mazes" and encode_setting(value) != encode_setting(first):
-                    self.fail(f"log.version({number}).mazes", "differ from log.version(1), which the file can't represent")
+                    self.fail(
+                        f"log.version({number}).mazes",
+                        "differs from log.version(1); the block-to-maze version is unresolved because "
+                        "ExperimentLog.newBlock can leave versionIndex reset to 1",
+                    )
 
     def _series(self, rows, start_times):
         frame_stamps, all_stamps = [], []
