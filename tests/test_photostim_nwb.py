@@ -1,12 +1,14 @@
 """Photostimulation in the Suite2p NWB file: targets, delivered stimulation, the imaging-day selection and a no-task
 acquisition, written and read back on small made-up data."""
 
+from datetime import date
+
 import h5py
 import numpy as np
 import pytest
 from pynwb import validate
 
-from tank_lab_to_nwb.imaging.laser_power import MEASURED, SCRIPT_ONLY, LaserPower, LaserPowerError, PowerChange, Reading
+from tank_lab_to_nwb.imaging.laser_power import OTHER_DAY, SCRIPT_ONLY, LaserPower, LaserPowerError, PowerChange, Reading
 from tank_lab_to_nwb.imaging.photostim import (
     CLASS_LABELS,
     NoTask,
@@ -108,10 +110,10 @@ def targets(**changes):
 
 
 SCRIPT = dict(target_mw=2.5, out_mw=20.0, source="prep_singlecell_stimtargets_m0.m lines 3-4")
-NOMINAL = LaserPower(**SCRIPT, grade=SCRIPT_ONLY)
-MEASURED_POWER = LaserPower(**SCRIPT, grade=MEASURED, readings=(
-    Reading(20.4, 20.8, "made-up words", "notes.txt:3", "2026-07-15, before", before=True),
-    Reading(19.0, 19.0, "more made-up words", "notes.txt:9", "2026-07-15, end of day", before=False),
+NOMINAL = LaserPower(**SCRIPT)
+MEASURED_POWER = LaserPower(**SCRIPT, path="made-up filter", readings=(
+    Reading(20.4, 20.8, "made-up words", "notes.txt:3", date(2026, 7, 15), "made-up filter", before=True),
+    Reading(19.0, 19.0, "more made-up words", "notes.txt:9", date(2026, 7, 15), "made-up filter", before=False, time="end of day"),
 ))
 
 
@@ -206,14 +208,25 @@ def test_measured_power_is_written_with_its_words_and_range(tmp_path, log, tiffs
         verify_suite2p(prepared, path, run, tiffs, extras=[session])
 
 
+def test_a_reading_of_the_day_before_the_header_date_stays_nominal(tmp_path, log, tiffs, run):
+    """The date comes from the TIFF header, so a record can't make its own reading count."""
+    record = LaserPower(**SCRIPT, path="made-up filter", readings=(Reading(31.0, 31.0, "made-up words", "notes.txt:3", date(2026, 7, 14), "made-up filter", before=True),))
+    _, path = _convert(tmp_path, log, tiffs, run, [PhotostimSession(targets=targets(), power=record)])
+    with h5py.File(path) as f:
+        table = f["processing/photostim/targets"]
+        assert "power_mw" not in table
+        np.testing.assert_allclose(table["nominal_power_mw"][()], [2.5, 3.0])
+        assert set(table["power_evidence"].asstr()[()]) == {OTHER_DAY}
+
+
 def test_the_power_record_must_give_the_header_percentages(tmp_path, log, tiffs, run):
-    record = LaserPower(target_mw=3.0, out_mw=20.0, source="prep_m0.m", grade=SCRIPT_ONLY)
+    record = LaserPower(target_mw=3.0, out_mw=20.0, source="prep_m0.m")
     with pytest.raises(LaserPowerError, match="12.5%"):
         _convert(tmp_path, log, tiffs, run, [PhotostimSession(targets=targets(), power=record)])
 
 
 def test_a_power_change_at_a_restart_shows_on_the_presentations(tmp_path, log, restarted, run):
-    record = LaserPower(**SCRIPT, grade=SCRIPT_ONLY, change=PowerChange(4, 3.0, "made-up record"))
+    record = LaserPower(**SCRIPT, change=PowerChange(4, 3.0, "made-up record"))
     _, path = _convert(tmp_path, log, restarted, run, [PhotostimSession(targets=targets(), power=record, restarts=[4], restart_source="made-up record")])
     assert not validate(path=str(path))
     with h5py.File(path) as f:

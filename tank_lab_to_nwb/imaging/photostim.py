@@ -430,9 +430,10 @@ class _Part:
                 if header is None or not np.allclose(header, (targets.x_um[k], targets.y_um[k], targets.z_um[k]), rtol=0, atol=1e-3):
                     raise PhotostimError(f"{acquisition.files[0].name}: target {k + 1} is programmed at {header} um in the header, not at {(targets.x_um[k], targets.y_um[k], targets.z_um[k])}")
         self.targets = targets
-        self.power = power
-        if power is not None:
-            power.check([group.power_percent for group in self.groups if group.n_points == 1], self.restarts, acquisition.files[0].name)
+        # The date the power is graded for comes from the header, never from the record.
+        self.power = None if power is None else power.on(epoch_datetime(acquisition.epoch).date())
+        if self.power is not None:
+            self.power.check([group.power_percent for group in self.groups if group.n_points == 1], self.restarts, acquisition.files[0].name)
 
     def power_columns(self, percents):
         return laser_power.no_record(percents) if self.power is None else self.power.columns(percents)
@@ -541,7 +542,7 @@ class PhotostimSession:
             description=f"Single-cell two-photon photostimulation through the imaging objective; one target per stimulus (processing/photostim/targets). excitation_lambda is SI.hSlmScan.wavelength from the ScanImage header, the wavelength the SLM was set for ({task.values.get('SI.hSlmScan.wavelength', 'not recorded')} m), not a measurement of the laser.",
             location="PLACEHOLDER: the brain area isn't recorded in these sources.",
         )
-        measured = self.power is not None and self.power.measured
+        measured = task.power is not None and task.power.measured
         rows = [
             ("rule.gating", f"channel 2 page mean < {GATING_THRESHOLD:g}", "A frame is stimulated (gated) when the mean of its channel 2 page is below this (the red PMT is off; channel 2 records the photostim gating signal), as in the lab's load_tiffs.m."),
             ("rule.delivery", "k-th gated frame of an acquisition = k-th unparked sequence entry of that acquisition, counted again from the first entry after each restart", "Each trigger (at most one per frame) advances the sequence from its first entry; park entries stimulate nothing and leave no gating. The lab's preprocess_singlecellstim_*_step2.m use the same rule. A restart (the sequence stopped and started) begins a new pass; restarts are given with the record that confirms them (task.restarts, notask.restarts)."),
