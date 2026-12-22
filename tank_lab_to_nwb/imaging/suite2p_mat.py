@@ -32,8 +32,27 @@ def _mat_value(value):
     return value
 
 
-def load_mark_export(path, acquisition):
-    """Match MATLAB planes to TIFFs in file order, preserving the export's shifted masks and images."""
+# stat entries with one value per mask pixel; the rest describe the whole ROI and stay as exported.
+PIXEL_KEYS = ("xpix", "ypix", "lam", "overlap", "soma_crop")
+
+
+def _trim_mask(roi, db):
+    """Drop an ROI's pixels outside the frame, in place, from every per-pixel stat entry. Returns how many."""
+    inside = (roi["xpix"] >= 0) & (roi["xpix"] < db["Lx"]) & (roi["ypix"] >= 0) & (roi["ypix"] < db["Ly"])
+    if inside.all():
+        return 0
+    for key in PIXEL_KEYS:
+        if key in roi and np.shape(roi[key]) == inside.shape:
+            roi[key] = roi[key][inside]
+    return int(np.count_nonzero(~inside))
+
+
+def load_mark_export(path, acquisition, trim_masks=False):
+    """Match MATLAB planes to TIFFs in file order, preserving the export's shifted masks and images.
+
+    Mask pixels outside the frame are refused, unless `trim_masks`: then only those pixels are dropped, and each plane's
+    `trimmed` lists (ROI index, pixels dropped, pixels exported).
+    """
     path = Path(path)
     keys = ("F", "Fneu", "ops", "stat", "meanImg", "refImg")
     mat = loadmat(path, variable_names=keys, struct_as_record=False)
@@ -88,8 +107,12 @@ def load_mark_export(path, acquisition):
         for roi in stat:
             for key in ("xpix", "ypix", "lam"):
                 roi[key] = np.atleast_1d(roi[key])
+        trimmed = []
+        if trim_masks:
+            sizes = [len(roi["xpix"]) for roi in stat]
+            trimmed = [(i, n, sizes[i]) for i, roi in enumerate(stat) if (n := _trim_mask(roi, db))]
         _validate_roi_masks(stat, db, path, where)
-        data = dict(stat=stat, source=source, db=db, settings=meta["settings"], reg_outputs=reg, detect_outputs={})
+        data = dict(stat=stat, source=source, db=db, settings=meta["settings"], reg_outputs=reg, detect_outputs={}, trimmed=trimmed)
         for key in ("F", "Fneu"):
             trace = mat[key].flat[number]
             if trace.shape != (len(stat), num_frames):

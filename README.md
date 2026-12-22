@@ -26,6 +26,9 @@ A sorting that nothing ties to a recording (for example one made from a clip) ca
 Add `--dandiset <folder>` to also name the file for DANDI under that folder (`dandi organize`) and run `dandi validate`
 on it. A file dandi rejects is an error: it stays out of the folder, and the report beside the NWB file says why.
 
+Damaged or oddly stored data is refused. [docs/provisional-corrections.md](docs/provisional-corrections.md) lists the
+opt-in corrections (a probe cut, rounding to float32, trimming masks) and how the file records them.
+
 ## Usage
 
 `TowersNWBConverter` (`tank_lab_to_nwb/convert_towers_task`) is the neuroconv front door to the same conversion.

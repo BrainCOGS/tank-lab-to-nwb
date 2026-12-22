@@ -10,6 +10,7 @@ from dataclasses import dataclass, field as dataclass_field
 import numpy as np
 from ndx_tank_metadata.registry import Field
 
+from ..corrections import Correction
 from .coerce import LossyConversionError, coerce
 from .loader import Enum, FunctionHandle, drop_never_run_trials, records
 from .registry import converter_registry
@@ -93,6 +94,7 @@ class NormalizedSession:
     settings: list
     series: list
     coverage: Coverage
+    corrections: list = dataclass_field(default_factory=list)  # changes made only because they were asked for
 
 
 def _resolve(record, subpath):
@@ -123,8 +125,10 @@ def _concat(arrays, dtype):
 
 
 class _Normalizer:
-    def __init__(self, log, file, registry):
+    def __init__(self, log, file, registry, round_float32=None):
         self.log = log
+        self.round_float32 = round_float32
+        self.rounded = {}  # field path -> [values changed, float64 values seen, largest change]
         self.file = file
         self.registry = registry
         self.coverage = Coverage()
@@ -135,7 +139,34 @@ class _Normalizer:
         raise ConversionError(f"{self.file}: {field_path}: {where}{message}")
 
     def coerce(self, values, field, row=None):
+        if self.round_float32 is not None and field.dtype == "float32" and np.asarray(values).dtype == np.float64:
+            values = self._rounded(np.asarray(values), field, row)
         return coerce(values, field.dtype, file=self.file, field=field.path, row=row, codes=field.codes, missing=field.missing)
+
+    def _rounded(self, values, field, row):
+        """float64 values rounded to float32, counted, or a LossyConversionError where one would move past the limit."""
+        with np.errstate(over="ignore"):
+            result = values.astype("float32")
+        moved = np.isfinite(values) & (result != values)
+        change = np.abs(result[moved].astype("float64") - values[moved])
+        worst = float(change.max(initial=0.0))
+        if not worst <= self.round_float32:
+            where = f"row {row}: " if row is not None else ""
+            raise LossyConversionError(f"{self.file}: {field.path}: {where}rounding to float32 moves a value by {worst!r}, over the limit of {self.round_float32!r}")
+        seen = self.rounded.setdefault(field.path, [0, 0, 0.0])
+        seen[:] = seen[0] + int(moved.sum()), seen[1] + values.size, max(seen[2], worst)
+        return result
+
+    def corrections(self):
+        return [
+            Correction(
+                f"{path} was rounded to float32, its declared type; the largest absolute change is {worst!r}, in the field's own unit",
+                f"{changed} of {seen} values",
+                "the log stores this field as float64 with values float32 can't hold exactly, where logs normally hold float32",
+            )
+            for path, (changed, seen, worst) in sorted(self.rounded.items())
+            if changed
+        ]
 
     # ---- one value ----
 
@@ -525,7 +556,7 @@ class _Normalizer:
         return NormalizedSession(
             file=self.file, subject_id=animal["name"], session_id=start.strftime("%Y%m%d"), session_start_time=start,
             trials=trial_columns, epochs=epoch_columns, mazes=mazes, stimulus_pairs=pairs, rig=rig, animal=animal_attributes,
-            lab_meta=lab_meta, settings=self.settings, series=series, coverage=self.coverage,
+            lab_meta=lab_meta, settings=self.settings, series=series, coverage=self.coverage, corrections=self.corrections(),
         )
 
     def _clock(self, blocks, session, session_start):
@@ -721,7 +752,7 @@ class _Normalizer:
         frame_stamps, all_stamps = [], []
         for row, trial in enumerate(rows):
             n_frames = trial["position"].shape[0]
-            time = coerce(np.asarray(trial["time"]).ravel(), "float32", file=self.file, field=TRIAL + "time", row=row).astype("float64")
+            time = self.coerce(np.asarray(trial["time"]).ravel(), self.registry[TRIAL + "time"], row).astype("float64")
             if time.size < n_frames:
                 self.fail(TRIAL + "time", f"has {time.size} rows but position has {n_frames}", row)
             frame_stamps.append(start_times[row] + time[:n_frames])
@@ -824,16 +855,24 @@ def encode_setting(value):
     return json.dumps(_plain(value))
 
 
-def normalize_log(log, file, registry=None):
+def normalize_log(log, file, registry=None, round_float32=None):
     """Normalize a decoded log. Raises LossyConversionError rather than change a value.
+
+    `round_float32` is a provisional correction, off by default: the largest change, in each field's own unit, allowed when
+    a float64 value of a float32 field is rounded. A larger one is still refused. What was rounded is written into the file.
 
     Trial slots ViRMEn preallocated and never ran, after a block's last trial, are left out and listed in
     coverage.dropped (see loader.ran_trials)."""
     log, never_run = drop_never_run_trials(log)
-    normalizer = _Normalizer(log, str(file), registry or converter_registry())
+    normalizer = _Normalizer(log, str(file), registry or converter_registry(), round_float32)
     for block, (first, last) in never_run.items():
         normalizer.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
             f"{last - first + 1} trial slots that never ran (start NaN, no iterations, time, position or choice) after the block's last trial: "
             "ViRMEn preallocates a block's trials. Left out, as U19's ingestion leaves trials with no choice (TowersBlock.fixLogs)."
         )
-    return normalizer.normalize()
+    session = normalizer.normalize()
+    session.corrections += [
+        Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice")
+        for block, (first, last) in never_run.items()
+    ]
+    return session

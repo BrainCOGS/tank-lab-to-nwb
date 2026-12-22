@@ -1,0 +1,25 @@
+# Provisional corrections
+
+The converter refuses data it can't write unchanged. Three corrections let a session through when someone decides the
+change is acceptable. Each is off by default and has to be asked for.
+
+| Correction | Python | Command line | What it does |
+|---|---|---|---|
+| Probe cut | `probe_cuts={"imec0": (sample, reason)}` in `ephys.convert_session` | `--cut-probe imec0 SAMPLE REASON` (with an empty `--raw-bands` and `--no-sync-edges`) | Uses a probe damaged near its end only before `sample`, the first sample left out |
+| Rounding to float32 | `round_float32=LIMIT` in `ephys.convert_session`, or `virmen.session.normalize_log` | `--round-float32 LIMIT` | Rounds float64 log values whose field is declared float32. A change over `LIMIT` (in the field's own unit) is still refused |
+| Mask trimming | `trim_masks=True` in `imaging.convert_suite2p` | `--trim-masks` | Drops the mask pixels of a `suite2pout.mat` that lie outside the image. The ROIs, traces and whole-ROI statistics stay as exported |
+
+With a probe cut:
+
+- Spikes and sync edges from the cut on are left out. The spikes are counted.
+- Iterations and laser pulses after the cut have NaN as their time on that probe. Nothing is extrapolated.
+- The behavior stays complete.
+- The units table gets `obs_intervals`, which end at the cut.
+- Raw bands and the sync-edge table are refused, because they would include the damaged end.
+
+## What the file records
+
+Each correction is one line in `NWBFile.notes`, starting with `PROVISIONAL CORRECTION`, and one row of the
+`provisional_corrections` table in scratch, with `what`, `count`, `why` and `status`. The conversion report repeats the rows
+under `corrections`. A cut probe also has `imec<N>.cut_sample` and `imec<N>.cut_reason` in `ephys_sync_alignment`. Trial
+slots that never ran, which the converter always leaves out, are recorded the same way.
