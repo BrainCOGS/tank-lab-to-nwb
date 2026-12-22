@@ -83,8 +83,8 @@ constraint-dependencies = ["zarr<3"]
 # 0.5.0 (the registry-generated schema) is released on GitHub but not yet on PyPI, so install it from its tag.
 # Drop this source once it's on PyPI. To work on both at once, `uv pip install -e` a local checkout.
 ndx-tank-metadata = { git = "https://github.com/BrainCOGS/ndx-tank-metadata", tag = "v0.5.0" }
-# Lives in the U19 repo (packages/u19-alignment) and isn't on PyPI. Pinned to a commit: U19-pipeline-python#281, the
+# Lives in the U19 repo (packages/u19-alignment) and isn't on PyPI. Pinned to a commit: U19-pipeline-python#281 with #280's later fixes (e62f7cf), the
 # imaging (#278) and ephys (#276) halves combined. U19 resolves this name to its workspace copy through an override, so
 # this pin only matters when the converter is installed on its own. Bump it whenever u19_alignment changes.
-u19-alignment = { git = "https://github.com/BrainCOGS/U19-pipeline-python", subdirectory = "packages/u19-alignment", rev = "144ce4a8972ae96d290ef82958f5e11fb926e3d6" }
+u19-alignment = { git = "https://github.com/BrainCOGS/U19-pipeline-python", subdirectory = "packages/u19-alignment", rev = "e62f7cf0cc83f1afa68d0ace74b8060c13893bd0" }
 
