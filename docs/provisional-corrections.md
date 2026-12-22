@@ -9,6 +9,9 @@ change is acceptable. Each is off by default and has to be asked for.
 | Rounding to float32 | `round_float32=LIMIT` in `ephys.convert_session`, or `virmen.session.normalize_log` | `--round-float32 LIMIT` | Rounds float64 log values whose field is declared float32. A change over `LIMIT` (in the field's own unit) is still refused |
 | Mask trimming | `trim_masks=True` in `imaging.convert_suite2p` | `--trim-masks` | Drops the mask pixels of a `suite2pout.mat` that lie outside the image. The ROIs, traces and whole-ROI statistics stay as exported |
 
+One more choice is recorded elsewhere: `--packets FIRST:STOP` aligns an imaging recording on some of its packets, for example
+when it spans two logs. See [imaging-timing.md](imaging-timing.md); the alignment row `fit.packet_range` records it.
+
 ## After the end of behavior
 
 The end of behavior is the end of the session. What goes wrong later needs no confirmation, and its `status` is
