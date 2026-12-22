@@ -158,6 +158,11 @@ A layout that doesn't divide evenly, a ROI on no plane, a plane with no ROI, a R
 off stops with an error. Suite2p output from a multi-ROI session is converted per field; see
 [imaging-suite2p.md](imaging-suite2p.md#multi-roi-sessions).
 
+## An acquisition without Suite2p results
+
+`python -m tank_lab_to_nwb.imaging.convert_timing LOG.mat OUTPUT.nwb TIFF [TIFF ...]` writes the behavior and every frame's time,
+plane and labels, with no pixels. The alignment, its quality check and the read-back are the same as for the other two files.
+
 ## Files for one session
 
 A session's raw and processed files are separate NWB files in one dandiset, told apart by name:
