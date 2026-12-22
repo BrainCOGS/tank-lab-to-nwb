@@ -241,9 +241,24 @@ def _float64_log(value=20.1):
     return make_log([make_block(trials)])
 
 
-def test_float64_positions_are_refused_by_default():
-    with pytest.raises(LossyConversionError, match="cuePos"):
-        normalize_log(_float64_log(), file="session.mat")
+def test_float64_positions_are_written_exactly_when_float32_would_round(tmp_path):
+    from pynwb import validate
+
+    path = tmp_path / "session.nwb"
+    session = write_and_verify(normalize_log(_float64_log(), file="session.mat"), path)
+    assert session.coverage.as_dict()["widened"] == {"log.block.trial.cuePos": "float64"}
+    with h5py.File(path) as file:
+        for name, expected in (("cuePos_left", [10.1]), ("cuePos_right", [20.1, 30.5, 40.25])):
+            data = file[f"intervals/trials/{name}"][()]
+            assert data.dtype == np.float64
+            assert data.tolist() == expected
+    assert validate(path=path) == []
+
+
+def test_fractional_start_cycle_still_refuses():
+    log = make_log([make_block(make_trial(StartCycle=scalar(1.1)))])
+    with pytest.raises(LossyConversionError, match="StartCycle"):
+        normalize_log(log, file="session.mat")
 
 
 def test_float64_positions_are_rounded_when_asked_and_counted(tmp_path):

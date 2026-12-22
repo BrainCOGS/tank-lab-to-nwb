@@ -8,7 +8,8 @@ import json
 from dataclasses import dataclass, field as dataclass_field, replace
 
 import numpy as np
-from ndx_tank_metadata.registry import Field
+from hdmf.validate.validator import check_type
+from ndx_tank_metadata.registry import Field, Registry
 
 from ..corrections import DERIVED, NO_DATA, Correction
 from .coerce import LossyConversionError, coerce
@@ -37,6 +38,10 @@ _PWM_HISTORIES = {TRIAL + "classHistory", TRIAL + "hitHistory"}
 
 class ConversionError(LossyConversionError):
     """A log value doesn't have the shape or form its registry entry declares."""
+
+
+class _NeedsFloat64(Exception):
+    """Restart normalization so all values of the field use the wider dtype."""
 
 
 @dataclass
@@ -71,6 +76,7 @@ class Coverage:
     structural: list = dataclass_field(default_factory=list)
     unregistered: list = dataclass_field(default_factory=list)
     clock: dict = dataclass_field(default_factory=dict)
+    widened: dict = dataclass_field(default_factory=dict)
 
     def as_dict(self):
         return {
@@ -81,6 +87,7 @@ class Coverage:
             "structural": sorted(set(self.structural)),
             "unregistered": sorted(set(self.unregistered)),
             "clock": self.clock,
+            **({"widened": self.widened} if self.widened else {}),
         }
 
 
@@ -158,9 +165,19 @@ class _Normalizer:
         raise ConversionError(f"{self.file}: {field_path}: {where}{message}")
 
     def coerce(self, values, field, row=None):
-        if self.round_float32 is not None and field.dtype == "float32" and np.asarray(values).dtype == np.float64:
-            values = self._rounded(np.asarray(values), field, row)
-        return coerce(values, field.dtype, file=self.file, field=field.path, row=row, codes=field.codes, missing=field.missing)
+        values = np.asarray(values)
+        double_to_single = field.dtype == "float32" and values.dtype == np.float64
+        if self.round_float32 is not None and double_to_single:
+            values = self._rounded(values, field, row)
+        context = dict(file=self.file, field=field.path, row=row, codes=field.codes, missing=field.missing)
+        try:
+            return coerce(values, field.dtype, **context)
+        except LossyConversionError:
+            if (self.round_float32 is not None or not double_to_single or self.registry.get(field.path) is None
+                    or (field.in_spec and not check_type(field.dtype, values.dtype))):
+                raise
+            coerce(values, "float64", **context)
+            raise _NeedsFloat64(field.path) from None
 
     def _rounded(self, values, field, row):
         """float64 values rounded to float32, counted, or a LossyConversionError where one would move past the limit."""
@@ -1046,6 +1063,7 @@ def derived_num_trials(log):
 def normalize_log(log, file, registry=None, round_float32=None):
     """Normalize a decoded log. Raises LossyConversionError rather than change a value.
 
+    By default a float32 field that requires float64 is widened if allowed by its schema.
     `round_float32` is a provisional correction, off by default: the largest change, in each field's own unit, allowed when
     a float64 value of a float32 field is rounded. A larger one is still refused. What was rounded is written into the file.
 
@@ -1055,13 +1073,22 @@ def normalize_log(log, file, registry=None, round_float32=None):
     num_trials = derived_num_trials(log) if "numTrials" not in log else None
     if num_trials is not None:
         log = {**log, "numTrials": np.array([[float(num_trials)]])}
-    normalizer = _Normalizer(log, str(file), registry or converter_registry(), round_float32)
+    registry = registry or converter_registry()
+    widened = {}
+    while True:
+        try:
+            session = _Normalizer(log, str(file), registry, round_float32).normalize()
+            break
+        except _NeedsFloat64 as need:
+            path = need.args[0]
+            widened[path] = "float64"
+            registry = Registry(replace(field, dtype="float64") if field.path == path else field for field in registry)
+    session.coverage.widened.update(widened)
     for block, (first, last) in never_run.items():
-        normalizer.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
+        session.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
             f"{last - first + 1} trial slots that never ran (start NaN, no iterations, time, position or choice) after the block's last trial: "
             "ViRMEn preallocates a block's trials. Left out, as U19's ingestion leaves trials with no choice (TowersBlock.fixLogs)."
         )
-    session = normalizer.normalize()
     session.corrections += [
         Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice", NO_DATA)
         for block, (first, last) in never_run.items()

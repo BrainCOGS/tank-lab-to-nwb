@@ -275,9 +275,11 @@ class TestLossless:
         with pytest.raises(LossyConversionError, match="forcedChoice"):
             _normalize(make_log([make_block(make_trial(forcedChoice=single(2)))]))
 
-    def test_double_in_a_float32_field_fails_when_inexact(self):
-        with pytest.raises(LossyConversionError, match="rewardScale"):
-            _normalize(make_log([make_block(make_trial(rewardScale=scalar(0.1)))]))
+    def test_double_in_a_float32_field_widens_when_inexact(self):
+        session = _normalize(make_log([make_block(make_trial(rewardScale=scalar(0.1)))]))
+        column = _column(session.trials, "rewardScale")
+        assert column.dtype == "float64"
+        assert column.data.tolist() == [0.1]
 
     def test_double_field_keeps_its_precision(self):
         value = 1 / 3
