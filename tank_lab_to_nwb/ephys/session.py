@@ -530,7 +530,7 @@ def build_session_sync(
                     refused.append(str(error))
         if gaps is None and refused and not allow_virmen_borrowed:
             hint = "" if restore_counter_order else ". If its values are only out of order, --restore-counter-order puts them back"
-            raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's pulse matching fails, and the iteration counter doesn't settle it: {'; '.join(refused)}{hint}")
+            raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's pulse matching fails, and the iteration counter doesn't settle it: {'; '.join(refused)}{hint}. allow_virmen_borrowed=True (--allow-virmen-borrowed) converts with ViRMEn's logged times instead, at lower accuracy; the file then says so.")
     del counter
     if gaps is not None:
         if iteration_time != "edge":
