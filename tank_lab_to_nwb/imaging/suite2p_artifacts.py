@@ -103,6 +103,11 @@ def verify_combined(root):
                 raise ValueError(label + " differs")
         else:
             aa, bb = np.asarray(a), np.asarray(b)
+            if aa.dtype == bb.dtype == object and aa.ndim and aa.shape == bb.shape:
+                # Such as Vmap, whose images differ in size.
+                for index, (x, y) in enumerate(zip(aa.ravel(), bb.ravel())):
+                    same(x, y, f"{label}[{index}]")
+                return
             nan = aa.dtype.kind in "fc" and bb.dtype.kind in "fc"
             if aa.shape != bb.shape or not np.array_equal(aa, bb, equal_nan=nan):
                 raise ValueError(label + " differs")

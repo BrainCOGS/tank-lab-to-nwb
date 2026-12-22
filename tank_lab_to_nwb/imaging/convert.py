@@ -130,11 +130,11 @@ def _check_alignment(alignment, acquisition, log):
         raise AlignmentError("the alignment given leaves frames without a clock fit")
 
 
-def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignment=None):
+def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignment=None, packet_range=None):
     """Read and align without writing. `log` is a path or an already decoded log.
 
     Pass a result from `imaging.alignment.align` to reuse it with the same TIFF timing and behavior log.
-    By default the strict alignment is computed here.
+    By default the strict alignment is computed here, from every packet or from those in `packet_range` (see `align`).
     """
     if isinstance(log, (str, Path)):
         file = file or log
@@ -151,7 +151,9 @@ def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignmen
     if np.any(np.diff(packets["frame_index"]) < 0):
         raise AlignmentError("I2C packets aren't in frame order")
     if alignment is None:
-        alignment = align(acquisition, log)
+        alignment = align(acquisition, log, packet_range)
+    elif packet_range is not None:
+        raise AlignmentError("give either an alignment or a packet range")
     else:
         _check_alignment(alignment, acquisition, log)
     found, clock = alignment.frame_times, alignment.clock
@@ -168,13 +170,15 @@ def prepare_session(log, tiff_paths, file=None, allow_incomplete=False, alignmen
     shift = session_start_shift(found.times + frame_offset)
     session = shifted_session(session, shift)
     clock_offsets = {run: offset + shift / 1e6 for run, offset in offsets.items()}
-    packet_run = np.array([clock.run(int(block)) for block in packets["block"]], dtype="int64")
+    matched = np.isfinite(alignment.packet_elapsed)  # all of them, unless a packet range was given
+    packet_run = np.asarray(found.run)[packets["frame_index"]].astype("int64")
+    packet_run[matched] = [clock.run(int(block)) for block in packets["block"][matched]]
     packet_times = np.empty(packet_run.size)
     packet_used = np.zeros(packet_run.size, dtype=bool)
     for run, fit in fits.items():
         these = packet_run == run
         packet_times[these] = fit.to_elapsed(packets["timestamp"][these]) + clock_offsets[run]
-        packet_used[these] = fit.used
+        packet_used[these & matched] = fit.used
     in_progress, record = in_progress_series(log, clock_offsets[clock.block_runs[-1]] if clock.block_runs else shift / 1e6)
     if record is not None:
         session = replace(session, settings=[*session.settings, *in_progress_settings(record)])
@@ -265,7 +269,7 @@ def _add_scanimage_tables(nwbfile, prepared, extra_alignment_rows=()):
         ("block", "1-based block.", _int32(packets["block"], "block")),
         ("trial", "1-based trial within the block.", _int32(packets["trial"], "trial")),
         ("iteration", "1-based iteration within the trial.", _int32(packets["iteration"], "iteration")),
-        ("elapsed", "Logged time of that iteration on ViRMEn's elapsed clock, in seconds.", prepared.packet_elapsed),
+        ("elapsed", "Logged time of that iteration on ViRMEn's elapsed clock, in seconds. NaN for a packet outside the alignment's fit.packet_range, if it has one.", prepared.packet_elapsed),
         ("session_time", "The packet's arrival mapped to this file's time, in seconds since session_start_time.", prepared.packet_times),
         ("used_in_fit", "Whether this packet was used in its ViRMEn clock run's fit.", prepared.packet_used),
     ]))

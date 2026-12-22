@@ -161,7 +161,8 @@ def test_float32_conversion_has_zero_tolerance(log, tiffs, run):
         load_suite2p(run, prepare_session(log, tiffs, file="session.mat"))
 
 
-def test_nonrigid_reconstruction_applies_half_pixel_shift():
+@pytest.mark.parametrize("block_size", [[4, 4], [4.0, 4.0]], ids=["int", "float"])
+def test_nonrigid_reconstruction_applies_half_pixel_shift(block_size):
     from tank_lab_to_nwb.imaging.suite2p_mapping import reconstruct_frame
 
     raw = np.tile(np.arange(9, dtype="int16") * 10, (9, 1))
@@ -171,8 +172,16 @@ def test_nonrigid_reconstruction_applies_half_pixel_shift():
         xoff1=np.full((1, 16), 0.5, dtype="float32"),
         yoff1=np.zeros((1, 16), dtype="float32"),
     )
-    result = reconstruct_frame(raw, reg, dict(nonrigid=True, block_size=[4, 4]), 0)
+    result = reconstruct_frame(raw, reg, dict(nonrigid=True, block_size=block_size), 0)
     np.testing.assert_array_equal(result[3], np.array([5, 15, 25, 35, 45, 55, 65, 75, 80]))
+
+
+def test_a_fractional_block_size_is_refused():
+    from tank_lab_to_nwb.imaging.suite2p_mapping import reconstruct_frame
+
+    reg = dict(xoff=np.array([0]), yoff=np.array([0]))
+    with pytest.raises(ValueError, match="block_size"):
+        reconstruct_frame(np.zeros((9, 9), dtype="int16"), reg, dict(nonrigid=True, block_size=[4.5, 4]), 0)
 
 
 def test_converter_refuses_registered_movie_with_shifted_frame_order(tmp_path, log, tiffs, run):
@@ -720,6 +729,29 @@ def test_combined_db_may_use_any_root(run, save_path):
     combined = _write_combined(run)
     np.save(combined / "db.npy", _combined_db(run, save_path.replace("suite2p", run.name)))
     assert verify_combined(run)["all_metadata_and_tiled_images_match"]
+
+
+def _object_array(*items):
+    array = np.empty(len(items), dtype=object)
+    array[:] = items
+    return array
+
+
+@pytest.mark.parametrize("change", [0, 1], ids=["same", "changed"])
+def test_images_of_several_sizes_in_combined_db_are_compared(run, change):
+    """Suite2p's Vmap: one correlation image per spatial scale, in an object array."""
+    path = run / "plane1/detect_outputs.npy"
+    detect = np.load(path, allow_pickle=True).item()
+    np.save(path, {**detect, "Vmap": _object_array(np.ones((3, 4)), np.full((2, 2), np.nan))})
+    combined = _write_combined(run)
+    db = _combined_db(run, f"{run.name}/combined")
+    db["Vmap"] = _object_array(np.ones((3, 4)) + change, np.full((2, 2), np.nan))
+    np.save(combined / "db.npy", db)
+    if change:
+        with pytest.raises(ValueError, match="combined db.Vmap"):
+            verify_combined(run)
+    else:
+        assert verify_combined(run)["all_metadata_and_tiled_images_match"]
 
 
 def test_combined_db_elsewhere_is_refused(run):
