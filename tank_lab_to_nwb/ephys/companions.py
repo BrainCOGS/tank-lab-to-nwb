@@ -131,7 +131,7 @@ def add_laser_pulses(nwbfile, sync, channel, threshold_volts=None, laser_ttls=No
     for name in probes:
         table.add_column(f"start_time_on_{name}", f"start_time on {name}'s own clock (sample / imSampRate), through the inverse of its sync map.")
         table.add_column(f"stop_time_on_{name}", f"stop_time on {name}'s own clock.")
-    on_probe = {name: (sync.clock.probes[name].to_probe(start - shift), sync.clock.probes[name].to_probe(stop - shift)) for name in probes}
+    on_probe = {name: (sync.on_probe(name, start - shift), sync.on_probe(name, stop - shift)) for name in probes}
     for k in range(rises.size):
         table.add_row(start_time=float(start[k]), stop_time=float(stop[k]), start_sample=int(rises[k]), stop_sample=int(falls[k]), level_volts=float(levels[k]), trial=int(trial[k]), kind=str(kind[k]),
                       **{f"{p}_time_on_{name}": float(on_probe[name][i][k]) for name in probes for i, p in ((0, "start"), (1, "stop"))})
@@ -269,9 +269,10 @@ def add_legacy_timing(nwbfile, sync, spikebehav=None, sync_data=None):
         rows.append(("itertime.source", str(spikebehav), "SpikeBehavTSs.mat itertime_sess: one value per iteration, in session order."))
         for name in sync.probe_streams:
             ours = np.concatenate(sync.iteration_seconds_on_probe(name))
+            known = np.isfinite(ours[:-1])  # not past a probe's cut
             diff = legacy - ours
             rows += [
-                (f"itertime_minus_time_on_{name}_ms", _stats_ms(diff[:-1]), f"legacy_itertime - time_on_{name}, all but the final iteration, in ms. Ms-level from clock drift (no sync correction) and iteration 1's convention; hundreds of ms at ViRMEn stalls."),
+                (f"itertime_minus_time_on_{name}_ms", _stats_ms(diff[:-1][known]), f"legacy_itertime - time_on_{name}, all but the final iteration, in ms. Ms-level from clock drift (no sync correction) and iteration 1's convention; hundreds of ms at ViRMEn stalls."),
                 (f"itertime_over_20ms_{name}", str(int(np.sum(np.abs(diff[:-1]) > 0.02))), "Iterations (all but the final one) more than 20 ms off: ViRMEn stalls, where its logged time precedes the pulse."),
             ]
             if name == next(iter(sync.probe_streams)):

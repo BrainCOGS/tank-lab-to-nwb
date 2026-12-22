@@ -21,6 +21,7 @@ from pynwb import NWBHDF5IO, NWBFile, TimeSeries
 from pynwb.behavior import Position, SpatialSeries
 from pynwb.file import Subject
 
+from ..corrections import record_corrections
 from .loader import load_log
 from .session import normalize_log
 from .verify import verify_round_trip
@@ -101,6 +102,7 @@ def build_nwbfile(session, metadata=None):
         subject=subject,
     )
     add_session_to_nwbfile(nwbfile, session)
+    record_corrections(nwbfile, session.corrections)
     return nwbfile
 
 

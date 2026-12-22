@@ -13,6 +13,7 @@ from pynwb import NWBHDF5IO
 from pynwb.misc import Units
 from u19_alignment.ephys.pulses import pipeline_index_lag
 
+from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, record_corrections, Correction
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
 from .probe import add_probe_electrodes, raw_channels
 from .sorting import read_sorting
@@ -41,6 +42,8 @@ class ProbeUnits:
     electrodes_rate: float  # the AP file's imSampRate: one sample is the units' resolution
     peak_channel: np.ndarray  # per unit, the saved AP channel of its peak
     departure: dict  # what the probe clock changed: spikes in behavior, and how many land in another iteration than sample / imSampRate puts them
+    observed: tuple = ()  # first and last second in the file its AP samples cover, up to its cut if it has one
+    dropped: int = 0  # spikes from the probe's cut on, left out
 
 
 class ProbeSpikeTimes(AbstractDataChunkIterator):
@@ -145,13 +148,16 @@ def check_sample_origin(sorted_probe, stream):
     return f"{origin}; the sorter read {exact} as many samples as {stream.bin_path.name} has ({stream.n_samples}){past}"
 
 
-def probe_spike_times(folder, to_seconds):
-    """A sorter folder's spike times in the file, unit after unit in cluster-id order, each unit's in file order."""
+def probe_spike_times(folder, to_seconds, stop=None):
+    """A sorter folder's spike times in the file, unit after unit in cluster-id order, each unit's in file order.
+
+    Spikes at sample `stop` (a probe's cut) or later are left out."""
     folder = Path(folder)
     spike_times = np.load(folder / "spike_times.npy").ravel()
     name = "spike_clusters.npy" if (folder / "spike_clusters.npy").is_file() else "spike_templates.npy"
     order = np.argsort(np.load(folder / name).ravel(), kind="stable")
-    return to_seconds(spike_times[order].astype(np.int64))
+    samples = spike_times[order].astype(np.int64)
+    return to_seconds(samples if stop is None else samples[samples < stop])
 
 
 def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
@@ -168,6 +174,10 @@ def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
         channels, channel_source, difference, offset = raw_channels(electrodes, sorted_probe.channel_map, sorted_probe.channel_positions)
         position_check = (difference, offset, channel_source)
         peak = channels[sorted_probe.peak_channel]
+        stop = sync.probe_cuts[name].sample if name in sync.probe_cuts else None
+        sorted_spikes = sorted_probe.n_spikes
+        if stop is not None:
+            sorted_probe = replace(sorted_probe, spike_samples=[train[: np.searchsorted(train, stop)] for train in sorted_probe.spike_samples])
         counts = np.array([train.size for train in sorted_probe.spike_samples], dtype=np.int64)
         # Under "params_rate" a spike is its sample over params.py's sample_rate, as the DB's CuratedClustering stores it.
         rate = sorted_probe.sample_rate_params if sync.clock.probe_clock == "params_rate" else None
@@ -181,9 +191,29 @@ def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
         # Neither samples nor times are kept: the writer makes each probe's times again when HDF5 asks for them.
         sorted_probe = replace(sorted_probe, spike_samples=[], n_spikes_read=int(counts.sum()))
         departure = dict(spikes_in_behavior=within, spikes_changing_iteration=changed, sample_rate_used=repr(rate or stream.rate))
-        times_of = partial(probe_spike_times, sorted_probe.folder, lambda samples, name=name, rate=rate: sync.clock.probe_samples_to_session(name, samples, rate=rate))
-        prepared.append((ProbeUnits(name, sorted_probe, electrodes, times_of, counts, position_check, stream.rate, peak, departure), how))
+        times_of = partial(probe_spike_times, sorted_probe.folder, lambda samples, name=name, rate=rate: sync.clock.probe_samples_to_session(name, samples, rate=rate), stop)
+        observed = tuple(sync.clock.probe_samples_to_session(name, [0, sync.used_samples(name)], rate=rate))
+        prepared.append((ProbeUnits(name, sorted_probe, electrodes, times_of, counts, position_check, stream.rate, peak, departure, observed, sorted_spikes - int(counts.sum())), how))
     return prepared
+
+
+def cut_corrections(sync, prepared):
+    """What each probe's cut left out, for the file."""
+    corrections = []
+    for probe, _ in prepared:
+        if probe.name not in sync.probe_cuts:
+            continue
+        cut, stream = sync.probe_cuts[probe.name], sync.probe_streams[probe.name]
+        lost = int(np.isnan(np.concatenate(sync.iteration_seconds_on_probe(probe.name))).sum())
+        corrections.append(Correction(
+            f"{probe.name} is used only before sample {cut.sample} of its {stream.n_samples}-sample AP file ({cut.sample / stream.rate:.6f} s on its own clock, {probe.observed[1]:.6f} s in this file). "
+            f"Spikes from there on are left out, its later sync edges are not used, its units' obs_intervals end there, and {lost} later iterations have no time on it (NaN in time_on_{probe.name}). "
+            "Behavior is complete. Per-unit metrics and labels are the sorter's, from the whole file",
+            f"{probe.dropped} spikes",
+            cut.reason,
+            PROVISIONAL if lost else AFTER_BEHAVIOR,
+        ))
+    return corrections
 
 
 def _units_columns(prepared):
@@ -207,8 +237,10 @@ def _units_columns(prepared):
     return [(name, descriptions[name], np.concatenate(values[name]) if kinds[name] == "f" else np.concatenate(values[name]).astype(object)) for name in names]
 
 
-def add_units(nwbfile, prepared):
-    """One units table for every probe, built from whole columns so a long session's spikes stay numpy arrays."""
+def add_units(nwbfile, prepared, with_observed=False):
+    """One units table for every probe, built from whole columns so a long session's spikes stay numpy arrays.
+
+    `with_observed` adds obs_intervals, for a session with a cut probe."""
     resolution = 1 / min(probe.electrodes_rate for probe, _ in prepared) if prepared else -1.0
     counts = np.concatenate([probe.counts for probe, _ in prepared])
     flat = ProbeSpikeTimes([int(probe.counts.sum()) for probe, _ in prepared], lambda i: prepared[i][0].times_of())
@@ -230,6 +262,9 @@ def add_units(nwbfile, prepared):
         VectorData(name="peak_channel", description="Saved AP channel of the AP file (0-383) where the unit's most frequent template has its largest peak-to-peak. See sorting_<probe> channel_source for how sorter channels were matched to saved ones.", data=peak),
         *[VectorData(name=name, description=description, data=data) for name, description, data in _units_columns(prepared)],
     ]
+    if with_observed:
+        observed = VectorData(name="obs_intervals", description="When the unit's probe was recorded and used, in this file's seconds; it ends at the cut of a probe that has one.", data=np.concatenate([np.tile(probe.observed, (probe.counts.size, 1)) for probe, _ in prepared]))
+        columns += [VectorIndex(name="obs_intervals_index", data=np.arange(1, counts.size + 1), target=observed), observed]
     nwbfile.units = Units(
         name="units",
         resolution=resolution,
@@ -283,7 +318,7 @@ def alignment_rows(sync, prepared=()):
     for name, sync_fit in clock.probes.items():
         if name == clock.sync_kind:
             continue
-        x = np.array([0.0, sync.probe_streams[name].n_samples / 2, sync.probe_streams[name].n_samples]) / clock.probe_rates[name]
+        x = np.array([0.0, sync.used_samples(name) / 2, sync.used_samples(name)]) / clock.probe_rates[name]
         correction = (sync_fit(x) - x) * 1e3
         rows += [
             (f"{name}.rate", repr(clock.probe_rates[name]), "Calibrated imSampRate from the AP meta file."),
@@ -298,7 +333,9 @@ def alignment_rows(sync, prepared=()):
     for name in sync.probe_streams:
         flat = np.concatenate(sync.iteration_seconds_on_probe(name))
         sync_seconds = np.concatenate(sync.iteration_seconds) - clock.shift
-        moved = (flat - sync_seconds) * 1e3
+        moved = (flat - sync_seconds)[np.isfinite(flat)] * 1e3
+        if not moved.size:
+            continue  # the probe's cut is before the first iteration
         rows.append((f"{name}.iteration_on_probe_ms", f"first {moved[0]:.3f}, middle {moved[moved.size // 2]:.3f}, last {moved[-1]:.3f}", f"How far the inverse of {name}'s sync map moves the iterations from sync-stream seconds onto {name}'s own seconds (sample / imSampRate since its AP file's first sample), in ms; ephys_iteration_edges' time_on_{name} holds every one."))
     for probe, _ in prepared:
         d = probe.departure
@@ -306,6 +343,11 @@ def alignment_rows(sync, prepared=()):
         rows += [
             (f"{probe.name}.spikes_in_behavior", str(d["spikes_in_behavior"]), "Spikes between the first and last iteration, by sample / imSampRate."),
             (f"{probe.name}.spikes_changing_iteration", f"{d['spikes_changing_iteration']} ({fraction:.2%})", "Of those, spikes this file's probe_clock puts in another iteration than sample / imSampRate does: the size of the departure, 0 under meta_rates."),
+        ]
+    for name, cut in sync.probe_cuts.items():
+        rows += [
+            (f"{name}.cut_sample", str(cut.sample), "The first sample of this probe's AP file left out. Nothing of the probe is used from there on; see provisional_corrections in scratch."),
+            (f"{name}.cut_reason", cut.reason, "Why the probe was cut."),
         ]
     if sync.shift_microseconds:
         rows.append(("shift_seconds", repr(sync.shift_microseconds / 1e6), "Seconds added to every time so that nothing is negative: a probe mapped onto the sync stream started before it. session_start_time is earlier by the same amount."))
@@ -405,7 +447,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     }
     nwbfile = build_nwbfile(sync.session, {**placeholder, **(metadata or {})})
     prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders)
-    add_units(nwbfile, prepared)
+    add_units(nwbfile, prepared, with_observed=bool(sync.probe_cuts))
+    record_corrections(nwbfile, cut_corrections(sync, prepared))
     _add_ecephys_tables(nwbfile, sync, prepared)
     if companions:
         from .companions import add_companions

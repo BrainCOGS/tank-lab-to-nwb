@@ -21,6 +21,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..npy import load_npy
+
 REQUIRED = ("spike_times.npy", "params.py", "channel_map.npy", "channel_positions.npy", "templates.npy")
 LABELS = ("good", "mua", "noise")
 MATLAB_BATCH_SAMPLES = 64 * 1024 + 64
@@ -282,7 +284,7 @@ def n_sorted_samples(folder, params, sorter):
                 return (n - batch + 1, n)
     ops = folder / "ops.npy"
     if sorter == "Kilosort 4" and ops.is_file():
-        record = np.load(ops, allow_pickle=True).item()
+        record = load_npy(ops).item()
         if "Nbatches" in record and "batch_size" in record:
             batches, size = int(record["Nbatches"]), int(record["batch_size"])
             return ((batches - 1) * size + 1, batches * size)
@@ -300,14 +302,14 @@ def padded_end_samples(folder, sorter):
     ops = Path(folder) / "ops.npy"
     if sorter != "Kilosort 4" or not ops.is_file():
         return None
-    value = np.load(ops, allow_pickle=True).item().get("nt0min")
+    value = load_npy(ops).item().get("nt0min")
     return None if value is None else int(value)
 
 
 def _ks4_batch_size(folder):
     ops = Path(folder) / "ops.npy"
     if ops.is_file():
-        return int(np.load(ops, allow_pickle=True).item().get("batch_size", 60000))
+        return int(load_npy(ops).item().get("batch_size", 60000))
     return 60000
 
 

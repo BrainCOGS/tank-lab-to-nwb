@@ -37,6 +37,7 @@ from u19_alignment.ephys.clock import (
     probe_sync,
 )
 
+from ..corrections import AFTER_BEHAVIOR, Correction
 from ..virmen.interface import aligned_session
 from ..virmen.loader import load_log, ran_trials, records
 from ..virmen.session import normalize_log
@@ -231,6 +232,48 @@ def read_probe_sync_edges(ap_bin, windows):
 
 
 @dataclass(frozen=True)
+class ProbeCut:
+    """Where a probe's AP file stops being used, because it is damaged from there on."""
+
+    sample: int  # first sample left out
+    reason: str
+
+
+def _checked_cuts(cuts, streams):
+    """`probe_cuts` as {probe: ProbeCut}, each inside its AP file and with a reason."""
+    checked = {}
+    for name, cut in (cuts or {}).items():
+        cut = cut if isinstance(cut, ProbeCut) else ProbeCut(int(cut[0]), str(cut[1]))
+        if name not in streams:
+            raise SessionSyncError(f"a cut was given for {name}, which isn't one of the session's probes ({', '.join(sorted(streams))})")
+        if not 0 < cut.sample < streams[name].n_samples:
+            raise SessionSyncError(f"{name}: a cut at sample {cut.sample} isn't inside {streams[name].bin_path.name} ({streams[name].n_samples} samples)")
+        if not cut.reason.strip():
+            raise SessionSyncError(f"{name}: a cut needs a reason, which the file records")
+        checked[name] = cut
+    return checked
+
+
+def _without_unlogged_pulses(trial_line, iteration_line, rate, trials):
+    """The iteration line without the last trial's pulses past the log's last iteration, and those pulses' rises.
+
+    Only for a log that stops early: every earlier trial has a pulse per logged iteration, and the last trial's first
+    pulses follow its logged times. Anything else leaves the line as it is, for the pipeline's count check to refuse.
+    """
+    logged = [np.asarray(times, dtype="float64").ravel() for _, times in trials]
+    counts = [times.size for times in logged]
+    edges = pulses.pulse_iteration_edges(trial_line, iteration_line, rate, counts)
+    if len(edges) != len(counts) or [e.size for e in edges[:-1]] != counts[:-1]:
+        return iteration_line, edges[0][:0] if edges else np.zeros(0, dtype=np.int64)
+    kept, extra = np.split(edges[-1], [counts[-1]])
+    if not extra.size or not pulses._pulses_follow_log(kept, logged[-1], rate):
+        return iteration_line, extra[:0]
+    line = np.array(iteration_line)
+    line[extra[0] :] = 0
+    return line, extra
+
+
+@dataclass(frozen=True)
 class SessionSync:
     """A session's clock, its behavior on that clock, and everything that shows how they were found."""
 
@@ -249,6 +292,7 @@ class SessionSync:
     shift_microseconds: int = 0
     recording_start: object = None  # the sync file's fileCreateTime: when its first sample was taken, to the second
     lines: dict = field(default_factory=dict)  # which channels carried the trial and iteration pulses, and why (read_behavior_lines)
+    probe_cuts: dict = field(default_factory=dict)  # name -> ProbeCut, for a probe used only up to a sample
 
     @property
     def lag_seconds(self):
@@ -259,8 +303,16 @@ class SessionSync:
         """Per trial, each iteration's time on a probe's own clock: seconds since its AP file's first sample, by
         sample / imSampRate, through the inverse of the probe's sync map. What a spike_times.npy sample over that rate
         should be compared with."""
-        fit = self.clock.probes[probe]
-        return [fit.to_probe(np.asarray(t, dtype="float64") - self.clock.shift) for t in self.iteration_seconds]
+        return [self.on_probe(probe, np.asarray(t, dtype="float64") - self.clock.shift) for t in self.iteration_seconds]
+
+    def on_probe(self, probe, sync_seconds):
+        """Sync-stream seconds on a probe's own clock, NaN from the probe's cut on: its clock isn't known there."""
+        seconds = self.clock.probes[probe].to_probe(sync_seconds)
+        return np.where(seconds < self.used_samples(probe) / self.clock.probe_rates[probe], seconds, np.nan) if probe in self.probe_cuts else seconds
+
+    def used_samples(self, probe):
+        """How many samples of a probe's AP file are used: all, or those before its cut."""
+        return self.probe_cuts[probe].sample if probe in self.probe_cuts else self.probe_streams[probe].n_samples
 
 
 def recording_start_time(stream):
@@ -292,6 +344,9 @@ def build_session_sync(
     iteration_time=ITERATION_TIME,
     allow_virmen_borrowed=False,
     behavior_lines=None,
+    probe_cuts=None,
+    round_float32=None,
+    drop_unlogged_pulses=True,
 ):
     """Build the clock of one session from its raw folder and behavior log, by the lab's rule. See docs/ephys-timing.md.
 
@@ -300,6 +355,13 @@ def build_session_sync(
     refused unless `allow_virmen_borrowed`, which times iterations by the ViRMEn-borrowed vectors and says so in the file.
     `behavior_lines` (a BehaviorLines or a dict of its fields) says where the trial and iteration pulses are, when the
     default (U19's choice from the meta file) is wrong for the rig.
+
+    Two corrections are off by default. `probe_cuts`, {probe: (sample, reason)}, uses a probe damaged near its
+    end only before that sample: later sync edges and spikes are left out, and later iterations have no time on that probe.
+    `round_float32` is normalize_log's.
+    The end of behavior is the end of the session: if the log stops before the recording does, the last trial's pulses
+    after its last logged iteration are left out and noted, provided every other pulse matches the log.
+    `drop_unlogged_pulses=False` refuses such a session instead.
     """
     session_folder = Path(session_folder)
     if isinstance(log_path, (str, Path)):
@@ -307,7 +369,7 @@ def build_session_sync(
         log = load_log(log_path)
     else:
         log, log_path = log_path, file or "log"
-    session = normalize_log(log, file=file)
+    session = normalize_log(log, file=file, round_float32=round_float32)
     if session_date is not None and str(session_date) < DIGITAL_WORD_SYNC_BEFORE:
         raise SessionSyncError(f"{session_folder}: recorded {session_date}, before {DIGITAL_WORD_SYNC_BEFORE}, when the sync used a digital-word frame counter. U19 refuses these sessions too ('Old sessions < 2022 not suported anymore'), and so does this converter.")
     sync_stream = sg.open_stream(sync_bin or sg.find_sync_stream(session_folder))
@@ -318,7 +380,10 @@ def build_session_sync(
     trials = saved_trials(log)
     if not trials:
         raise SessionSyncError(f"{log_path}: no saved trials")
+    unlogged = np.zeros(0, dtype=np.int64)
     try:
+        if drop_unlogged_pulses:
+            iteration_line, unlogged = _without_unlogged_pulses(trial_line, iteration_line, sync_stream.rate, trials)
         result = pulses.pipeline_sync(trial_line, iteration_line, sync_stream.rate, behavior_time_vector(trials))
     except (IndexError, ValueError) as error:
         n_pulses = pulses.get_idx_trial_start(trial_line)[0].size
@@ -358,10 +423,11 @@ def build_session_sync(
             raise SessionSyncError(f"{session_folder}: no raw AP file for {', '.join(missing)}")
         probe_files = {n: p for n, p in probe_files.items() if f"imec{n}" in probes}
     fits, rates, streams, paired = {sync_stream.kind: identity_sync(sync_edges.size)}, {sync_stream.kind: sync_stream.rate}, {}, {}
-    for number, ap_bin in probe_files.items():
-        name = f"imec{number}"
-        stream = sg.open_stream(ap_bin)
-        probe_edges = read_probe_sync_edges(ap_bin, sg.sampling_windows(stream, every_seconds=every_seconds))
+    ap_streams = {f"imec{number}": sg.open_stream(ap_bin) for number, ap_bin in probe_files.items()}
+    cuts = _checked_cuts(probe_cuts, ap_streams)
+    for name, stream in ap_streams.items():
+        used = replace(stream, n_samples=cuts[name].sample) if name in cuts else stream
+        probe_edges = read_probe_sync_edges(stream.bin_path, sg.sampling_windows(used, every_seconds=every_seconds))
         fits[name] = probe_sync(probe_edges, stream.rate, stream.first_sample, sync_edges, sync_stream.rate, sync_stream.first_sample)
         rates[name], streams[name], paired[name] = stream.rate, stream, probe_edges
     clock = EphysClock(sync_stream.kind, sync_stream.rate, probe_clock, fits, rates)
@@ -373,7 +439,15 @@ def build_session_sync(
     start = recording_start_time(sync_stream) - timedelta(microseconds=shift)
     session = replace(session, session_start_time=start, settings=[*session.settings, *_clock_settings(session, sync_stream, shift)])
     seconds = [t + shift / 1e6 for t in seconds]
-    return SessionSync(clock, session, sync_stream, streams, result, vectors, iteration_time, indices, edges, seconds, trials, paired, shift, start, lines)
+    if unlogged.size:
+        first, last = (unlogged[[0, -1]] - 0.5) / sync_stream.rate + shift / 1e6
+        session.corrections.append(Correction(
+            f"the last iteration pulses of trial {len(trials)}, the last one, were left out: the log holds {trials[-1][1].size} iterations of it and the recording {trials[-1][1].size + unlogged.size} pulses. The pulses left out run from {first:.6f} s to {last:.6f} s in this file, and no behavior is known there. Every logged iteration keeps its measured pulse",
+            f"{unlogged.size} pulses",
+            "the behavior log stops before the recording does. Every earlier trial has one pulse per logged iteration, and this trial's first pulses follow its logged times",
+            AFTER_BEHAVIOR,
+        ))
+    return SessionSync(clock, session, sync_stream, streams, result, vectors, iteration_time, indices, edges, seconds, trials, paired, shift, start, lines, cuts)
 
 
 def _clock_settings(session, stream, shift):

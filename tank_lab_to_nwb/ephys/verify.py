@@ -55,6 +55,9 @@ def verify_ephys(sync, prepared, nwbfile_path):
             name = "spike_clusters.npy" if (folder / "spike_clusters.npy").is_file() else "spike_templates.npy"
             spike_clusters = np.load(folder / name).ravel().astype(np.int64)
             ids = np.unique(spike_clusters)
+            if probe.name in sync.probe_cuts:
+                before = spike_times < sync.probe_cuts[probe.name].sample
+                spike_times, spike_clusters = spike_times[before], spike_clusters[before]
             first, last = (starts[row], index[row + ids.size - 1]) if ids.size else (0, 0)
             stored_probe = times[first:last]
             if not np.array_equal(clusters[row : row + ids.size], ids) or set(probes[row : row + ids.size]) != {probe.name}:

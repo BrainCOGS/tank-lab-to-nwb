@@ -10,6 +10,8 @@ from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
+from ..corrections import Correction, record_corrections
+from ..npy import load_npy
 from ..virmen.coerce import coerce
 from .scanimage import _FILE_NAME, _SPLIT_NAME, SPLIT_SOURCE
 
@@ -25,7 +27,7 @@ SETTINGS_ARRAY_LIMIT = 1000
 
 
 def _npy(folder, name):
-    value = np.load(folder / f"{name}.npy", allow_pickle=True)
+    value = load_npy(folder / f"{name}.npy")
     return value.item() if value.shape == () else value
 
 
@@ -347,11 +349,12 @@ def _validate_roi_masks(stat, db, folder, where):
             raise ValueError(f"{where}: invalid ROI pixels/weights")
 
 
-def load_suite2p(roots, prepared):
+def load_suite2p(roots, prepared, trim_masks=False):
     """Validate counts and geometry against TIFF headers; never use combined's padded traces.
 
     Returns one dict per field, in field order, holding its Suite2p arrays and `source`, its Suite2pPlane.
     NumPy object files must come from a trusted run: loading them executes pickle.
+    `trim_masks` is load_mark_export's, a provisional correction for a suite2pout.mat only.
     """
     acquisition = prepared.acquisition
     roots = resolve_suite2p_source(roots, [file.path for file in acquisition.files])
@@ -359,7 +362,9 @@ def load_suite2p(roots, prepared):
     if mat is not None:
         from .suite2p_mat import load_mark_export
 
-        return load_mark_export(mat, acquisition)
+        return load_mark_export(mat, acquisition, trim_masks=trim_masks)
+    if trim_masks:
+        raise ValueError(f"{roots}: trim_masks applies only to a suite2pout.mat, not to a Suite2p folder")
     planes = []
     for source in match_planes(roots, acquisition):
         field, folder = source.field, source.folder
@@ -532,7 +537,21 @@ def _imaging_plane_text(field, layout):
     return f"{place}, {at}. PLACEHOLDER: indicator, location and wavelengths await metadata."
 
 
-def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion=None, extras=()):
+def _mask_corrections(planes):
+    """What load_mark_export trimmed, for the file."""
+    found = [(data["source"].field.label, *trimmed) for data in planes for trimmed in data.get("trimmed", ())]
+    if not found:
+        return []
+    pixels = sum(dropped for _, _, dropped, _ in found)
+    listed = "; ".join(f"{label} ROI {roi}: {dropped} of {total} pixels" for label, roi, dropped, total in found)
+    return [Correction(
+        f"mask pixels outside the image were trimmed: {listed} (0-based ROI rows). The ROIs, their other pixels, their traces and Suite2p's whole-ROI statistics are unchanged, and the archived source has the original masks",
+        f"{pixels} pixel{'s' if pixels != 1 else ''} in {len(found)} ROI{'s' if len(found) != 1 else ''}",
+        "the export's masks were shifted between planes and keep pixels just past the image edge, which no image pixel matches",
+    )]
+
+
+def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion=None, extras=(), trim_masks=False):
     """Build ophys interfaces plus a byte-exact source archive for fields without an NWB equivalent.
 
     `root` is one Suite2p output folder or several; each plane folder's field comes from `match_planes`.
@@ -559,7 +578,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
 
     root = resolve_suite2p_source(root, [file.path for file in prepared.acquisition.files])
     is_mat = _mat_source(root) is not None
-    planes = load_suite2p(root, prepared)
+    planes = load_suite2p(root, prepared, trim_masks=trim_masks)
     base = source_base(root)
     nwb = build_nwbfile(
         prepared.session,
@@ -596,6 +615,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             "TIFF file order and per-file counts were checked against ops; pixel-level frame identity was not tested."
         )
     nwb.notes = notes
+    record_corrections(nwb, _mask_corrections(planes))
     gating_means = _add_gating_trace(nwb, prepared)
     _add_scanimage_tables(nwb, prepared, _companion_rows(companion))
     _add_in_progress(nwb, prepared)
@@ -828,7 +848,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     return nwb
 
 
-def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=()):
+def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=(), trim_masks=False):
     """Write, then independently verify; no upload or automatic organization. `root` is one Suite2p folder or several."""
     from pynwb import NWBHDF5IO
     from .convert import prepare_session
@@ -839,16 +859,16 @@ def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=
 
     mapping = None
     if _mat_source(root) is None:
-        load_suite2p(root, prepared)
+        load_suite2p(root, prepared, trim_masks=trim_masks)
         mapping = prove_frame_mapping(prepared.acquisition, root)
     companion = read_companion(raw_nwb, prepared) if raw_nwb is not None else None
     with NWBHDF5IO(str(output), "w") as io:
-        io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion, extras=extras))
-    verify_suite2p(prepared, output, root, tiffs, companion=companion, mapping=mapping, extras=extras)
+        io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion, extras=extras, trim_masks=trim_masks))
+    verify_suite2p(prepared, output, root, tiffs, companion=companion, mapping=mapping, extras=extras, trim_masks=trim_masks)
     return prepared
 
 
-def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, extras=()):
+def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, extras=(), trim_masks=False):
     """Compare HDF5 against fresh NumPy files and independently parsed TIFF headers, exactly."""
     import h5py
     from ..virmen.verify import verify_round_trip, _check_series
@@ -873,7 +893,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
     root = resolve_suite2p_source(root, tiffs)
     base = source_base(root)
     is_mat = _mat_source(root) is not None
-    mat_planes = load_suite2p(root, prepared) if is_mat else []
+    mat_planes = load_suite2p(root, prepared, trim_masks=trim_masks) if is_mat else []
     planes = [data["source"] for data in mat_planes] if is_mat else match_planes(root, prepared.acquisition)
     with h5py.File(output) as f:
         scan = f["processing/ophys"]
@@ -903,7 +923,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
                 stat, cells = meta["stat"], None
             else:
                 meta = read_plane(folder)
-                stat = np.load(folder / "stat.npy", allow_pickle=True)
+                stat = load_npy(folder / "stat.npy")
                 cells = np.load(folder / "iscell.npy")
             segmentation = ophys[f"ImageSegmentation/PlaneSegmentation{suffix}"]
             link = getattr(segmentation.get("imaging_plane", getlink=True), "path", None)
