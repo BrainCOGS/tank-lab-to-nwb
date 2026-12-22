@@ -20,8 +20,8 @@ The end of behavior is the end of the session. What goes wrong later needs no co
 `accepted: after the end of behavior`:
 
 - If the log stops before the recording does, the last trial's iteration pulses after its last logged iteration are left
-  out. This is on by default. The session is still refused unless every earlier trial has one pulse per iteration and the
-  last trial's first pulses follow its logged times. `--no-drop-unlogged-pulses` refuses it always.
+  out. This is on by default. Lost pulses and unlogged ones are told apart by the trial's own pulse and the logged times, in one
+  solution, so a session can have both corrections. It is refused if that can't be settled. `--no-drop-unlogged-pulses` refuses it always.
 - A probe cut that comes after the last logged iteration is accepted. A cut before it is provisional.
 
 With a probe cut:
@@ -41,6 +41,8 @@ session. See [ephys-timing.md](ephys-timing.md#missing-onebox-pulses).
 Iterations whose write a NIDQ's iteration counter skips are treated the same way, also by default, but the `status` is
 provisional. See [ephys-timing.md](ephys-timing.md#missing-counter-writes).
 
+A session in which every iteration has its pulse, but some could be another's, has a provisional correction that lists them.
+
 ## `numTrials` of older logs
 
 ViRMEn adds 1 to `numTrials` at each trial's end and has saved it since 2020-11-16, but some rigs ran older code after that.
@@ -54,8 +56,9 @@ test, and the 5 where it was one too low all fail it.
 
 ## A sorting that doesn't say what was sorted
 
-The converter tests its spikes against the raw voltage, by default. The `status` is `accepted: judged by the raw-voltage check
-...`, whether the sorting was taken or a probe's units were left out. See
+The converter tests its spikes against the raw voltage, by default. The `status` is provisional, whether the sorting was taken or a
+probe's units were left out: someone who knows which file was sorted should confirm it. The correction also names the stretches
+of the recording where the voltage can't tell. See
 [ephys-timing.md](ephys-timing.md#when-the-sorters-files-dont-say).
 
 ## What the file records

@@ -13,10 +13,10 @@ from pynwb import NWBHDF5IO
 from pynwb.misc import Units
 from u19_alignment.ephys.pulses import pipeline_index_lag
 
-from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, RAW_VOLTAGE, Correction, record_corrections
+from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, Correction, record_corrections
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
 from .probe import add_probe_electrodes, probe_geometry, raw_channels
-from .raw_evidence import METHOD, check_raw_voltage
+from .raw_evidence import AGREES, CHECK_EVERY, DISAGREES, METHOD, NEARLY, check_raw_voltage
 from .sorting import read_sorting
 
 # Allen's term for the whole brain, the most these files can honestly claim; the pipeline's probe locations aren't used yet.
@@ -244,26 +244,38 @@ def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None, raw_volt
 
 
 def origin_corrections(evidence):
-    """What the raw voltage settled, or didn't, for the file."""
+    """What the raw voltage says for or against each probe, for the file. Provisional either way: the data's owner may know which file was sorted."""
     return [
-        Correction(f"{e.probe}'s sorting was taken as made from this recording because its spikes fit the raw voltage", f"{e.units} units, {e.spikes} spikes", f"{e.why}. {e.verdict}", RAW_VOLTAGE)
+        Correction(f"{e.probe}'s sorting was taken as made from this recording because its spikes fit the raw voltage", f"{e.units} units, {e.spikes} spikes", f"{e.why}. {e.verdict}. See processing/ecephys/raw_voltage_check_{e.probe}")
         if e.verdict.holds else
-        Correction(f"{e.probe}'s units were left out", f"{e.units} units, {e.spikes} spikes", f"{e.why}, and the raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}", RAW_VOLTAGE)
+        Correction(f"{e.probe}'s units were left out", f"{e.units} units, {e.spikes} spikes", f"{e.why}, and the raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}. See processing/ecephys/raw_voltage_check_{e.probe}")
         for e in evidence
     ]
 
 
-def _evidence_table(e):
-    w = e.verdict.windows
-    return _table(f"raw_voltage_check_{e.probe}", (
-        f"Does {e.probe}'s sorting belong to this recording? {'Yes' if e.verdict.holds else 'NOT SHOWN, so its units were left out'}. {METHOD} {e.verdict.limits} Sorter folder: {e.folder}."), [
+def _evidence_tables(e):
+    """The windows, and the short checks between them."""
+    w, c = e.verdict.windows, e.verdict.checks
+    about = f"Does {e.probe}'s sorting belong to this recording? {'Its spikes fit, so its units are here, provisionally' if e.verdict.holds else 'NOT SHOWN, so its units were left out'}."
+    yield _table(f"raw_voltage_check_{e.probe}", f"{about} {METHOD} {e.verdict.limits} Sorter folder: {e.folder}.", [
         ("start_sample", "First sample of the window in the AP file.", np.array([x.start for x in w])),
         ("stop_sample", "End of the window, not included.", np.array([x.stop for x in w])),
-        ("units_tested", "The window's largest units with enough spikes.", np.array([x.units for x in w])),
+        ("units_tested", "The window's largest independent units with enough spikes.", np.array([x.units for x in w])),
         ("units_at_spike_times", "Of those, units whose average peaks at their spike times.", np.array([x.found for x in w])),
         ("median_lag", "Median over units of where the average peaks, in samples after the spike time.", np.array([x.lag for x in w])),
         ("median_strength", "Median over units of the average at the spike times, in standard errors.", np.array([x.strength for x in w])),
+        ("spread", "Distance between the outermost units' sites, in um.", np.array([x.spread for x in w])),
     ])
+    if c:
+        yield _table(f"raw_voltage_stretches_{e.probe}", f"The short checks of raw_voltage_check_{e.probe}, one per {CHECK_EVERY:.0f} s of the AP file. Where `result` isn't 'at the spike times', nothing shows that the spikes there are at their own samples.", [
+            ("start_sample", "First sample of the check in the AP file.", np.array([x.start for x in c])),
+            ("stop_sample", "End of the check, not included.", np.array([x.stop for x in c])),
+            ("events", "Spikes used; those at the same moment count once.", np.array([x.events for x in c])),
+            ("strength", "The average at the spike times, in standard errors.", np.array([x.strength for x in c])),
+            ("best_lag", "Where the average is largest, in samples after the spike times.", np.array([x.lag for x in c])),
+            ("best_strength", "The average there.", np.array([x.best for x in c])),
+            ("result", f"At the spike times: {AGREES:.0f} standard errors or more there. NOT: {DISAGREES:.0f} or more over {NEARLY} samples away, and twice as much as there.", np.array([x.result for x in c], dtype=object)),
+        ])
 
 
 def cut_corrections(sync, prepared):
@@ -382,7 +394,7 @@ def alignment_rows(sync, prepared=()):
         ("iterations.with_edge", str(n_edges), "Of those, iterations whose index sits at an edge of the line."),
         ("iterations.first_time", repr(float(seconds[0])), "The first iteration's time in this file: when behavior began in the recording."),
         ("iterations.last_time", repr(float(seconds[-1])), "The last iteration's time."),
-        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match, stream.kind == "nidq")),
+        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match, pipeline.mode == "counter_bit0")),
         ("between_iterations", "interpolated", "A time that isn't an iteration's, such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its distance from the first or last one outside them (VirmenDataInterface's rule). Trials the pipeline didn't sync, or with a different iteration count, stop the conversion."),
     ]
     for name, sync_fit in clock.probes.items():
@@ -426,14 +438,15 @@ def alignment_rows(sync, prepared=()):
 
 GAP_METHOD = (
     "In a trial the pulse follows ViRMEn's logged time by a nearly constant delay, except that a stall after the logging holds it up. The recorded pulses are matched "
-    "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost in complete trials, a pulse of odd length being where writes were held up. "
+    "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost, a late pulse or one of odd length being where writes were held up. A trial's first pulse is matched by the trial's own pulse. "
+    "A pulse a whole frame late whose successor was lost can't be told from the successor's own pulse, so the iterations beside most gaps are flagged as uncertain. "
     "An iteration left without a pulse is timed at its logged time plus its trial's usual delay, plus how late the pulse is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours; a trial's first iteration "
     "is timed at the trial's own pulse, which the same call sends. Pulses are never moved."
 )
 
 
 COUNTER_GAP_METHOD = (
-    "The iteration counter's six bits name the iteration (its number modulo 64), so a skipped value says exactly which iteration has no write. Every recorded write times the iteration it names and is never moved. "
+    "The iteration counter's six bits name the iteration (its number modulo 64), so a skipped value says which iteration has no write, provided each value was recorded as sent. Every recorded write times the iteration it names and is never moved. "
     "An iteration without one is timed at its logged time plus its trial's usual delay, plus how late the write is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours."
 )
 
@@ -441,6 +454,12 @@ COUNTER_GAP_METHOD = (
 def _gap_rows(match, counter=False):
     if match is None:
         return []
+    if not match.missing.any():
+        return [
+            ("gaps.estimated", "0", "Every iteration has a pulse, or a write of the counter, of its own."),
+            ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations for which another reading of the recording fits nearly as well (uncertain in ephys_iteration_edges)."),
+            ("gaps.possible_error_ms", f"largest {match.possible_error.max() * 1e3:.1f}", "Possible error of those iterations' times (possible_error in ephys_iteration_edges)."),
+        ]
     if counter:
         error = match.possible_error[match.missing]
         return [
@@ -453,7 +472,7 @@ def _gap_rows(match, counter=False):
         ("gaps.method", "least-cost match to ViRMEn's logged times", GAP_METHOD),
         ("gaps.estimated", str(int(missing.sum())), "Iterations with no recorded pulse, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
         ("gaps.estimated_from_trial_pulse", str(int(match.from_trial_pulse.sum())), "Of those, a trial's first iteration, estimated at the trial's own pulse. In complete trials the two are 3.5 ms apart in the median and 7.6 ms in 99.9 %, in either order."),
-        ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/100 as likely (uncertain in ephys_iteration_edges)."),
+        ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/1000 as likely, or can't be told apart by time (uncertain in ephys_iteration_edges)."),
         ("gaps.possible_error_ms", f"median {np.median(error[missing]) * 1e3:.1f}, largest {error[missing].max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges). It is largest where ViRMEn stalled after the logging: then it is the range of the pulse's place after stalls of the same length."),
     ]
 
@@ -580,7 +599,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     record_corrections(nwbfile, [*cut_corrections(sync, prepared), *origin_corrections(evidence)])
     _add_ecephys_tables(nwbfile, sync, prepared)
     for found in evidence:
-        nwbfile.processing["ecephys"].add(_evidence_table(found))
+        for table in _evidence_tables(found):
+            nwbfile.processing["ecephys"].add(table)
     if companions:
         from .companions import add_companions
 

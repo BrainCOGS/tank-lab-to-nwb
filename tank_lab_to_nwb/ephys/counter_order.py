@@ -11,17 +11,24 @@ its change, or have its own value written later. They are uncertain, by as much 
 
 Missing (`fill_gaps`): the counter's value names the iteration, so a value that is skipped says exactly which one has no write.
 Every write keeps its time and only those iterations are estimated, as a OneBox's are (pulse_gaps.py). There is nothing to
-choose between, so no other iteration is uncertain. Values both missing and out of order aren't resolved.
+choose between, so no other iteration is uncertain. Values both missing and out of order aren't resolved. All of this
+takes the recorded value at its word: a write that was lost and a neighbour's that carried its number would look the same.
+
+The last 0 (`_terminal_zero`): ViRMEn can clear the lines when it ends, which looks like the write of iteration 64, 128, ...
+Its time tells the two apart, or else the iteration is flagged.
 """
 
 import numpy as np
 
-from .pulse_gaps import EARLY, MAX_MISSING_FRACTION, MIN_ON_TIME_FRACTION, STALL, PulseMatch, _held_up, _place
+from .pulse_gaps import EARLY, FRAME, MAX_MISSING_FRACTION, MIN_ON_TIME_FRACTION, STALL, PulseMatch, _held_up, _place
 
 COUNTS = 64  # the counter's six bits
 SAME_WRITE = 0.0003  # s: lines changing closer than this are one write; the closest two writes seen are 0.6 ms apart
 AT_TRIAL_PULSE = 0.001  # s: iteration 1 raises the trial line in the same write
 BEFORE_TRIAL = 0.003  # s: a trial's writes start at most this long before its pulse
+# s: a 0 that comes this long after the next logged iteration was due is a clear. In 35,257 trials of 127 NIDQ sessions no
+# write but a session's last was more than 0.19 s late; the one clear among them came 37 s after the log.
+CLEARED = 0.25
 
 
 class CounterOrderError(ValueError):
@@ -46,11 +53,10 @@ def counter_writes(counter, rate):
     return counter[changes[stop - 1]].astype(np.int64), sample
 
 
-def _by_trial(values, samples, trial_samples, logged, rate, in_order):
+def _by_trial(values, samples, trial_samples, logged, rate):
     """Per trial: its name, logged times, trial pulse, and the values and samples of the writes after iteration 1's.
 
-    ViRMEn clears the lines when it ends. That last 0 is left out: it is one write too many or, if the values should be
-    `in_order`, doesn't follow 63."""
+    A last 0 that is one write too many is left out: ViRMEn clears the lines when it ends."""
     if trial_samples.size != len(logged):
         raise CounterOrderError(f"{trial_samples.size} trial pulses for {len(logged)} logged trials")
     bounds = np.append(np.searchsorted(samples, trial_samples - int(BEFORE_TRIAL * rate)), samples.size)
@@ -61,9 +67,29 @@ def _by_trial(values, samples, trial_samples, logged, rate, in_order):
             v, at = v[1:], at[1:]
         elif v.size and at[0] - trial_samples[t] <= AT_TRIAL_PULSE * rate:
             raise CounterOrderError(f"{name}: the counter is set to {v[0]} at the trial's pulse, not to 1")
-        if t == len(logged) - 1 and v.size and v[-1] == 0 and (v.size == times.size or in_order and v.size > 1 and v[-2] != COUNTS - 1):
+        if t == len(logged) - 1 and v.size and v[-1] == 0 and v.size == times.size:
             v, at = v[:-1], at[:-1]
         yield name, times, trial_samples[t], v, at
+
+
+def _terminal_zero(name, times, trial_sample, v, at, rate):
+    """Is the session's last write, a 0, an iteration's own or ViRMEn clearing the lines? Returns (number of the iteration it
+    would be, whether to keep it, when that iteration was due in seconds, or NaN if the time is that of its write)."""
+    before = 1 + np.cumsum((np.diff(np.append(1, v[:-1])) - 1) % COUNTS + 1)
+    last = int(before[-1]) if before.size else 1
+    number, n = last + (-last - 1) % COUNTS + 1, times.size
+    seconds, known = (np.append(trial_sample, at) - 0.5) / rate, np.append(1, before)
+    if known[-1] > n:
+        return number, True, np.nan  # the values before it are already off, which the caller refuses
+    own = (seconds[:-1] - times[known - 1])[1:] if known.size > 1 else seconds[:1] - times[0]
+    due = times + np.median(own)
+    if number > n:
+        if seconds[-1] < due[-1] - EARLY:
+            raise CounterOrderError(f"{name}: the counter returns to 0 before the log's last iteration, which isn't one its values lead to")
+        return number, False, np.nan
+    if number < n and seconds[-1] > max(due[number] + CLEARED, due[-1] - EARLY):
+        return number, False, np.nan
+    return number, True, due[number - 1] if seconds[-1] - due[number - 1] > FRAME else np.nan
 
 
 def restore_order(values, samples, trial_samples, logged, rate):
@@ -75,7 +101,7 @@ def restore_order(values, samples, trial_samples, logged, rate):
     """
     values, samples, trial_samples = (np.asarray(x, dtype=np.int64) for x in (values, samples, trial_samples))
     edges, earliest, latest, uncertain, trials = [], [], [], [], []
-    for t, (name, times, trial_sample, v, at) in enumerate(_by_trial(values, samples, trial_samples, logged, rate, in_order=False)):
+    for t, (name, times, trial_sample, v, at) in enumerate(_by_trial(values, samples, trial_samples, logged, rate)):
         n = times.size
         if v.size != n - 1:
             raise CounterOrderError(f"{name}: {v.size + 1} counter writes for {n} logged iterations, so some are missing or extra, not only out of order")
@@ -97,6 +123,10 @@ def restore_order(values, samples, trial_samples, logged, rate):
             due = times + np.percentile(seconds - times, 10)  # when it would have been written had nothing waited
             low[waiting] = np.minimum(np.minimum(low - 1 / rate, own), due)[waiting]  # never 0, which means not uncertain
             high[waiting] = np.maximum(high, own)[waiting]
+        if t == len(logged) - 1 and v.size and v[-1] == 0:
+            due = times[-1] + np.median(seconds[1:] - times[1:])
+            if seconds[-1] - due > FRAME:  # it could be ViRMEn clearing the lines, with the last write lost
+                waiting[-1], low[-1] = True, min(low[-1], due - EARLY)
         edges.append(edge)
         earliest.append(low)
         latest.append(high)
@@ -115,8 +145,14 @@ def fill_gaps(values, samples, trial_samples, logged, rate, end):
     values account for every logged iteration of every trial, in order.
     """
     values, samples, trial_samples = (np.asarray(x, dtype=np.int64) for x in (values, samples, trial_samples))
-    matched, trials = [], []
-    for t, (name, times, trial_sample, v, at) in enumerate(_by_trial(values, samples, trial_samples, logged, rate, in_order=True)):
+    matched, trials, unsettled = [], [], None
+    for t, (name, times, trial_sample, v, at) in enumerate(_by_trial(values, samples, trial_samples, logged, rate)):
+        if t == len(logged) - 1 and v.size and v[-1] == 0:
+            number, own, due = _terminal_zero(name, times, trial_sample, v, at, rate)
+            if not own:
+                v, at = v[:-1], at[:-1]
+            elif np.isfinite(due):
+                unsettled = (number, due)
         n, n_missing = times.size, times.size - 1 - v.size
         if n_missing < 0:
             raise CounterOrderError(f"{name}: {v.size + 1} counter writes for {n} logged iterations")
@@ -159,8 +195,7 @@ def fill_gaps(values, samples, trial_samples, logged, rate, end):
         # Nothing is logged after the session's last iteration. ViRMEn is shutting down, and writes that do come can be
         # over 30 s late, so only the end of the recording bounds a missing one.
         after = following[t] if np.isfinite(following[t]) else np.inf
-        possible = np.zeros((chosen.size, due.size - chosen.size + 1), dtype=bool)
-        possible[np.arange(chosen.size), chosen - np.arange(chosen.size)] = True
+        possible = np.column_stack([np.arange(chosen.size), chosen])
         first = np.full(due.size, np.nan)
         first[0] = matched[t][0]
         found = _place(due, held, chosen, possible, matched[t][chosen], first, after, end)
@@ -169,6 +204,13 @@ def fill_gaps(values, samples, trial_samples, logged, rate, end):
         _, seconds[at], earliest[at], latest[at], _ = found
     if np.any(np.diff(seconds) <= 0):
         raise CounterOrderError("the iterations' times don't increase")
-    nothing = np.zeros(measured.size, dtype=bool)
+    uncertain = np.zeros(measured.size, dtype=bool)
+    if unsettled is not None:
+        # Its write is kept. If it is ViRMEn's clear instead, this iteration and those after it came when they were due.
+        number, due = unsettled
+        at = slice(begins[-2] + number - 1, begins[-1])
+        uncertain[at] = True
+        earliest[at] = np.minimum(earliest[at], due - EARLY + np.asarray(logged[-1])[number - 1 :] - logged[-1][number - 1])
+        trials = sorted({*trials, len(logged) - 1})
     pulse = np.where(edge >= 0, np.cumsum(edge >= 0) - 1, -1)
-    return PulseMatch(pulse, seconds, earliest, latest, nothing, nothing.copy(), trials), edge
+    return PulseMatch(pulse, seconds, earliest, latest, uncertain, np.zeros(measured.size, dtype=bool), trials), edge
