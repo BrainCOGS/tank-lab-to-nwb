@@ -37,6 +37,21 @@ Two-channel stimulation acquisitions also carry the per-frame `PhotostimGating` 
 in-task acquisition. If Suite2p traces span in-task and dark TIFFs together, they need a matching split of the processed
 arrays before conversion. The converter checks this by requiring the recorded file order and per-file counts to match.
 
+### Photostimulation power
+
+ScanImage records the beam power in percent only. To get mW, pass a `laser_power.LaserPower` per acquisition
+(`PhotostimSession(power=...)`, `NoTask(power=...)`) with the rig script's two numbers, a grade and, if there are any, the
+power-meter readings with their exact words, file and line:
+
+| Grade | Columns written |
+|---|---|
+| `measured that day` | `power_mw`, `power_mw_low`, `power_mw_high` (range of the readings that apply) |
+| `measured another day`, `script only` | `nominal_power_mw` |
+
+`power_evidence` repeats the grade on every row. A grade without its reading is refused, and so is a record whose numbers
+don't give the header's percentages. If the power was changed when the sequence restarted, `PowerChange` marks it: the header
+only shows the first power, so `photostim_presentations` gets `power_percent_in_use` and `power_differs_from_header`.
+
 ## Alignment and what it means
 
 `prepare_session` supplies the normalized behavior, frame times, session-start shift, in-progress trial, frame labels,

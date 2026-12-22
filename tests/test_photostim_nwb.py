@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from pynwb import validate
 
+from tank_lab_to_nwb.imaging.laser_power import MEASURED, SCRIPT_ONLY, LaserPower, LaserPowerError, PowerChange, Reading
 from tank_lab_to_nwb.imaging.photostim import (
     CLASS_LABELS,
     NoTask,
@@ -106,7 +107,12 @@ def targets(**changes):
     return Targets(**values)
 
 
-CALIBRATION = dict(pow_target_mw=2.5, pow_out_objective_mw=20.0, source="prep_singlecell_stimtargets_m0.m lines 3-4")
+SCRIPT = dict(target_mw=2.5, out_mw=20.0, source="prep_singlecell_stimtargets_m0.m lines 3-4")
+NOMINAL = LaserPower(**SCRIPT, grade=SCRIPT_ONLY)
+MEASURED_POWER = LaserPower(**SCRIPT, grade=MEASURED, readings=(
+    Reading(20.4, 20.8, "made-up words", "notes.txt:3", "2026-07-15, before", before=True),
+    Reading(19.0, 19.0, "more made-up words", "notes.txt:9", "2026-07-15, end of day", before=False),
+))
 
 
 def _frame_reference(n, gated, targets_by_frame):
@@ -126,7 +132,7 @@ def _convert(tmp_path, log, tiffs, run, extras):
 
 def test_stimulation_day_tables_link_targets_presentations_and_rois(tmp_path, log, tiffs, run):
     reference = _frame_reference(801, GATED, {11: 1, 12: 1, 40: 2, 41: 2, 300: 1, 301: 1, 302: 2})
-    session = PhotostimSession(targets=targets(), reference=reference, calibration=CALIBRATION)
+    session = PhotostimSession(targets=targets(), reference=reference, power=NOMINAL)
     prepared, path = _convert(tmp_path, log, tiffs, run, [session])
     assert not validate(path=str(path))
     with h5py.File(path) as f:
@@ -169,7 +175,52 @@ def test_stimulation_day_tables_link_targets_presentations_and_rois(tmp_path, lo
         provenance = dict(zip(module["provenance"]["key"].asstr()[()], module["provenance"]["value"].asstr()[()]))
         assert provenance["task.reference.gated_frames_only_here"] == "0"
         assert provenance["task.reference.target_disagreements"] == "0"
-        assert provenance["calibration.pow_target_consistent"] == "True"
+        assert provenance["task.power.evidence"] == SCRIPT_ONLY
+        assert "measured power" in provenance["not_recorded"]
+        assert "power_mw" not in table and "power_mw" not in groups
+        assert list(table["power_evidence"].asstr()[()]) == [SCRIPT_ONLY] * 2
+        assert "power_percent_in_use" not in shown
+
+
+def test_measured_power_is_written_with_its_words_and_range(tmp_path, log, tiffs, run, dark):
+    session = PhotostimSession(targets=targets(), power=MEASURED_POWER, notask=_notask(dark, power=NOMINAL))
+    prepared, path = _convert(tmp_path, log, tiffs, run, [session])
+    assert not validate(path=str(path))
+    with h5py.File(path) as f:
+        module = f["processing/photostim"]
+        for table, rows in ((module["targets"], slice(None)), (module["stimulus_groups"], slice(0, 2))):
+            assert "nominal_power_mw" not in table
+            np.testing.assert_allclose(table["power_mw"][rows], [0.125 * 20.6, 0.15 * 20.6])
+            np.testing.assert_allclose(table["power_mw_low"][rows], [0.125 * 19, 0.15 * 19])
+            np.testing.assert_allclose(table["power_mw_high"][rows], [0.125 * 20.8, 0.15 * 20.8])
+        # The no-task acquisition has its own record, here without a reading.
+        assert "power_mw" not in module["stimulus_groups_notask"]
+        np.testing.assert_allclose(module["stimulus_groups_notask/nominal_power_mw"][:2], [2.5, 3.0])
+        provenance = dict(zip(module["provenance"]["key"].asstr()[()], module["provenance"]["value"].asstr()[()]))
+        assert provenance["task.power.reading0"] == '20.4 to 20.8 mW. "made-up words" (notes.txt:3)'
+        assert provenance["notask.power.evidence"] == SCRIPT_ONLY
+        assert "measured power" not in provenance["not_recorded"]
+    with h5py.File(path, "r+") as f:
+        f["processing/photostim/targets/power_mw"][0] = 9
+    with pytest.raises(RoundTripError, match="power_mw"):
+        verify_suite2p(prepared, path, run, tiffs, extras=[session])
+
+
+def test_the_power_record_must_give_the_header_percentages(tmp_path, log, tiffs, run):
+    record = LaserPower(target_mw=3.0, out_mw=20.0, source="prep_m0.m", grade=SCRIPT_ONLY)
+    with pytest.raises(LaserPowerError, match="12.5%"):
+        _convert(tmp_path, log, tiffs, run, [PhotostimSession(targets=targets(), power=record)])
+
+
+def test_a_power_change_at_a_restart_shows_on_the_presentations(tmp_path, log, restarted, run):
+    record = LaserPower(**SCRIPT, grade=SCRIPT_ONLY, change=PowerChange(4, 3.0, "made-up record"))
+    _, path = _convert(tmp_path, log, restarted, run, [PhotostimSession(targets=targets(), power=record, restarts=[4], restart_source="made-up record")])
+    assert not validate(path=str(path))
+    with h5py.File(path) as f:
+        shown = f["intervals/photostim_presentations"]
+        np.testing.assert_allclose(shown["power_percent_in_use"][()], [12.5, 15.0, 15.0, 12.5, 15.0, 18.0, 18.0])
+        np.testing.assert_array_equal(shown["power_differs_from_header"][()], [False] * 4 + [True] * 3)
+        np.testing.assert_allclose(f["processing/photostim/targets/power_percent"][()], [12.5, 15.0])
 
 
 def test_reference_disagreements_are_refused_unless_accepted(tmp_path, log, tiffs, run):
@@ -297,9 +348,9 @@ def test_imaging_day_selection_must_agree_with_the_roi_counts(tmp_path, log, tif
         _convert(tmp_path, log, tiffs, run, [TargetSelection(selection)])
 
 
-def _notask(dark, reference=None):
+def _notask(dark, reference=None, power=None):
     traces = {plane: {"F": np.arange(20, dtype="float32")[None, :] + plane, "Fneu": np.ones((1, 20), dtype="float32")} for plane in (0, 1)}
-    return NoTask(acquisition=dark, traces=traces, reference=reference, source="made-up slice")
+    return NoTask(acquisition=dark, traces=traces, reference=reference, source="made-up slice", power=power)
 
 
 def test_no_task_acquisition_shares_rois_and_is_timed_by_epoch(tmp_path, log, tiffs, run, dark):
