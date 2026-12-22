@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -275,7 +276,12 @@ def isolated_stream_folder(bin_path, root=None):
         target = os.path.relpath(source, folder)
         if link.is_symlink() and os.readlink(link) == target:
             continue
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to(target)
+        # Two conversions of one recording can get here together, so the link is swapped in whole, never unlinked first
+        # (one failed with FileExistsError). It is made outside `folder`, which neo may be scanning.
+        fresh = root / f".{folder.name}-{uuid.uuid4().hex}"
+        fresh.symlink_to(target)
+        try:
+            os.replace(fresh, link)
+        finally:
+            fresh.unlink(missing_ok=True)
     return folder

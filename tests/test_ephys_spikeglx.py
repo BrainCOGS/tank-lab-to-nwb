@@ -1,5 +1,7 @@
 """SpikeGLX files: the library read and the direct read give the same values, so neither is the source of a disagreement."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pytest
 
@@ -81,3 +83,18 @@ def test_isolated_folder_holds_only_links(nidq_file, tmp_path):
     assert sorted(p.name for p in folder.iterdir()) == ["run_g0_t0.nidq.bin", "run_g0_t0.nidq.meta"]
     assert all(p.is_symlink() and not p.readlink().is_absolute() for p in folder.iterdir())
     assert sg.isolated_stream_folder(path, root=tmp_path / "links") == folder
+
+
+def test_isolated_stream_folder_when_two_conversions_link_the_same_recording(tmp_path):
+    """Both see no link yet, and the other one makes it first: neither may fail."""
+    path = tmp_path / "run_g0_t0.nidq.bin"
+    path.write_bytes(b"")
+    path.with_suffix(".meta").write_text("")
+    with ThreadPoolExecutor(16) as pool:
+        for round_ in range(30):
+            root = tmp_path / f"links{round_}"
+            folders = list(pool.map(lambda _: sg.isolated_stream_folder(path, root=root), range(16)))  # noqa: B023
+            assert len(set(folders)) == 1
+            assert sorted(p.name for p in folders[0].iterdir()) == [path.name, path.with_suffix(".meta").name]
+            assert all(p.resolve().parent == tmp_path for p in folders[0].iterdir())
+            assert list(folders[0].parent.iterdir()) == [folders[0]], "a temporary link was left behind"
