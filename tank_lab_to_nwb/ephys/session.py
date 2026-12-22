@@ -37,11 +37,12 @@ from u19_alignment.ephys.clock import (
     probe_sync,
 )
 
-from ..corrections import AFTER_BEHAVIOR, Correction
+from ..corrections import AFTER_BEHAVIOR, ESTIMATED, Correction
 from ..virmen.interface import aligned_session
 from ..virmen.loader import load_log, ran_trials, records
 from ..virmen.session import normalize_log
 from . import spikeglx as sg
+from .pulse_gaps import PulseGapError, match_pulses
 
 # Pipeline rule (BehaviorSync.make): before this date the iteration count is a digital word, which U19 no longer supports.
 DIGITAL_WORD_SYNC_BEFORE = "2021-06-01"
@@ -274,6 +275,59 @@ def _without_unlogged_pulses(trial_line, iteration_line, rate, trials):
     return line, extra
 
 
+def _match_with_gaps(trial_line, iteration_line, rate, trials):
+    """Match a OneBox's pulses to the log when some trials have fewer than logged. See docs/ephys-timing.md.
+
+    Returns (indices, edges, PulseMatch), the first two per trial as the pipeline and `iteration_edges` give them, or
+    None when no pulse is missing or the trial pulses don't match the log, which the pipeline's own checks deal with.
+    """
+    counts = [np.size(times) for _, times in trials]
+    starts, _ = pulses.get_idx_trial_start(trial_line)
+    by_trial = pulses.pulse_iteration_edges(trial_line, iteration_line, rate, counts)
+    found = [e.size for e in by_trial]
+    if starts.size != len(counts) or found == counts or sum(found) >= sum(counts):
+        return None
+    rises, falls = pulses.rising_edges(iteration_line), pulses.rising_edges(1 - np.asarray(iteration_line))
+    falls = falls[falls > rises[0]]
+    if falls.size < rises.size:
+        falls = np.append(falls, len(iteration_line))  # still high when the recording stops
+    seconds = [(samples - 0.5) / rate for samples in (rises, falls, starts + 1)]
+    match = match_pulses([start + times for start, times in trials], *seconds, found, len(iteration_line) / rate)
+    edges = np.where(match.missing, -1, rises[match.pulse])
+    # As the pipeline stores them: the sample before each edge, and the trial pulse for a trial's first iteration.
+    indices = np.rint(match.seconds * rate + 0.5).astype(np.int64) - 1
+    ends = np.cumsum(counts)
+    indices[ends - counts] = starts
+    return np.split(indices, ends[:-1]), np.split(edges, ends[:-1]), match
+
+
+def _listed(missing, counts):
+    """'trial 3: 14, 20-22; trial 9: 1' for the flagged iterations of a session, counted from 1."""
+    out = []
+    for trial, flags in enumerate(np.split(missing, np.cumsum(counts)[:-1]), start=1):
+        at = np.flatnonzero(flags) + 1
+        if at.size:
+            runs = np.split(at, np.flatnonzero(np.diff(at) > 1) + 1)
+            out.append(f"trial {trial}: " + ", ".join(str(r[0]) if r.size == 1 else f"{r[0]}-{r[-1]}" for r in runs))
+    return "; ".join(out)
+
+
+def _gap_correction(match, counts):
+    n, error = int(match.missing.sum()), match.possible_error
+    from_trial = int(match.from_trial_pulse.sum())
+    return Correction(
+        f"{n} of {match.missing.size} logged iterations have no pulse in the OneBox recording, and their times are estimates, not measurements: "
+        f"{n - from_trial} from ViRMEn's logged times and the measured pulses around them, {from_trial} (a trial's first) from the trial's own pulse. "
+        f"Possible error: median {np.median(error[match.missing]) * 1e3:.1f} ms, at most {error[match.missing].max() * 1e3:.1f} ms. Every recorded pulse keeps its measured time. "
+        f"{int(match.uncertain.sum())} iterations, estimated or not, are uncertain: another placement of the gap fits nearly as well. "
+        "ephys_iteration_edges says which are which (time_source, uncertain, possible_error). "
+        f"Estimated: {_listed(match.missing, counts)}",
+        f"{n} iterations",
+        "the rig lost these pulses, because its writes to the line were held up and pulses ran into each other. Every trial has its own pulse, and every recorded pulse follows the log",
+        ESTIMATED,
+    )
+
+
 @dataclass(frozen=True)
 class SessionSync:
     """A session's clock, its behavior on that clock, and everything that shows how they were found."""
@@ -283,7 +337,7 @@ class SessionSync:
     sync_stream: sg.Stream
     probe_streams: dict  # name -> Stream of the raw AP file
     pipeline: pulses.PipelineSync
-    vectors: str  # which pipeline vectors timed the iterations: "regular", "fixed" or "virmen_borrowed"
+    vectors: str  # which pipeline vectors timed the iterations: "regular", "fixed", "estimated_gaps" or "virmen_borrowed"
     iteration_time: str
     iteration_idx_vector: np.ndarray  # the vectors used, per trial
     edges: list  # per trial, the edge sample of each iteration, -1 if there's none at the index
@@ -294,6 +348,7 @@ class SessionSync:
     recording_start: object = None  # the sync file's fileCreateTime: when its first sample was taken, to the second
     lines: dict = field(default_factory=dict)  # which channels carried the trial and iteration pulses, and why (read_behavior_lines)
     probe_cuts: dict = field(default_factory=dict)  # name -> ProbeCut, for a probe used only up to a sample
+    match: object = None  # the PulseMatch, if iterations without a pulse were estimated (vectors "estimated_gaps")
 
     @property
     def lag_seconds(self):
@@ -348,6 +403,7 @@ def build_session_sync(
     probe_cuts=None,
     round_float32=None,
     drop_unlogged_pulses=True,
+    estimate_missing_pulses=True,
 ):
     """Build the clock of one session from its raw folder and behavior log, by the lab's rule. See docs/ephys-timing.md.
 
@@ -363,6 +419,8 @@ def build_session_sync(
     The end of behavior is the end of the session: if the log stops before the recording does, the last trial's pulses
     after its last logged iteration are left out and noted, provided every other pulse matches the log.
     `drop_unlogged_pulses=False` refuses such a session instead.
+    A OneBox loses some iteration pulses. When every trial has its pulse, the iterations without one get an estimated
+    time and are flagged; `estimate_missing_pulses=False` refuses such a session instead. A NIDQ is never estimated.
     """
     session_folder = Path(session_folder)
     if isinstance(log_path, (str, Path)):
@@ -381,7 +439,7 @@ def build_session_sync(
     trials = saved_trials(log)
     if not trials:
         raise SessionSyncError(f"{log_path}: no saved trials")
-    unlogged = np.zeros(0, dtype=np.int64)
+    unlogged, gaps = np.zeros(0, dtype=np.int64), None
     try:
         if drop_unlogged_pulses:
             iteration_line, unlogged = _without_unlogged_pulses(trial_line, iteration_line, sync_stream.rate, trials)
@@ -396,18 +454,32 @@ def build_session_sync(
             why = "are the trial and iteration lines wired as the pipeline expects?"
         read = f"trial {lines['trial']}, iteration {lines['iteration']}; {lines['chosen']}"
         raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's iteration detection failed on these lines ({read}): {type(error).__name__}: {error}; {why}") from error
-    if result.regular_sync_status == 1 or result.fixed_sync_status == 1:
+    if sync_stream.kind == "obx" and result.mode == "pulse_signal" and estimate_missing_pulses:
+        try:
+            gaps = _match_with_gaps(trial_line, iteration_line, sync_stream.rate, trials)
+        except PulseGapError as error:
+            if not allow_virmen_borrowed:
+                raise SessionSyncError(f"{sync_stream.bin_path}: iteration pulses are missing, and the ones there can't be matched to the log: {error}") from error
+    if gaps is not None:
+        if iteration_time != "edge":
+            raise SessionSyncError(f"{sync_stream.bin_path}: iteration pulses are missing. Their times are estimated only with iteration_time 'edge', not {iteration_time!r}")
+        vectors, (indices, _, _) = "estimated_gaps", gaps
+    elif result.regular_sync_status == 1 or result.fixed_sync_status == 1:
         vectors, indices = ("regular" if result.regular_sync_status == 1 else "fixed"), result.iteration_idx_vector
     elif allow_virmen_borrowed:
         vectors, indices = "virmen_borrowed", result.iteration_idx_vector_from_virmen
     else:
         raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's pulse matching fails on this session (regular {result.regular_sync_status}, fixed {result.fixed_sync_status}; trial {lines['trial']}, iteration {lines['iteration']}). Only the ViRMEn-borrowed vectors exist: each trial's start pulse plus ViRMEn's logged times, which the pipeline marks lower accuracy. Pass allow_virmen_borrowed=True (--allow-virmen-borrowed) to convert with them; the file then says so.")
-    edges = iteration_edges(indices, trial_line, iteration_line, result.mode, sync_stream.rate)
+    edges = gaps[1] if gaps is not None else iteration_edges(indices, trial_line, iteration_line, result.mode, sync_stream.rate)
     if vectors == "virmen_borrowed":
         # ViRMEn's logged times aren't measurements, even where one lands on an edge by chance: only the trial pulse is.
         edges = [np.where(np.arange(e.size) == 0, e, -1) for e in edges]
     del trial_line, iteration_line
-    seconds = iteration_times(indices, edges, sync_stream.rate, iteration_time)
+    if gaps is not None:
+        match = gaps[2]
+        seconds = np.split(match.seconds, np.cumsum([e.size for e in edges])[:-1])
+    else:
+        match, seconds = None, iteration_times(indices, edges, sync_stream.rate, iteration_time)
     try:
         aligned = behavior_timestamps(seconds, [times.size for _, times in trials])
     except ValueError as error:
@@ -448,7 +520,9 @@ def build_session_sync(
             "the behavior log stops before the recording does. Every earlier trial has one pulse per logged iteration, and this trial's first pulses follow its logged times",
             AFTER_BEHAVIOR,
         ))
-    return SessionSync(clock, session, sync_stream, streams, result, vectors, iteration_time, indices, edges, seconds, trials, paired, shift, start, lines, cuts)
+    if match is not None:
+        session.corrections.append(_gap_correction(match, [e.size for e in edges]))
+    return SessionSync(clock, session, sync_stream, streams, result, vectors, iteration_time, indices, edges, seconds, trials, paired, shift, start, lines, cuts, match)
 
 
 def _clock_settings(session, stream, shift):

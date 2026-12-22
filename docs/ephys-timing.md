@@ -30,10 +30,11 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
 | Case | The pipeline gives | The converter |
 |---|---|---|
 | A saved trial past the last trial pulse (recording stopped early) | no iteration indices | stops, naming the trial |
-| A trial whose synced iteration count differs from the log's | some iterations without indices; the pipeline's regular status can still be 1, because it accepts any number of small mismatches when the only big one is the last trial (S8b: 22 trials) | stops, naming the trial |
+| A NIDQ trial whose synced iteration count differs from the log's | some iterations without indices; the pipeline's regular status can still be 1, because it accepts any number of small mismatches when the only big one is the last trial (S8b: 22 trials) | stops, naming the trial |
 | More saved trials than trial pulses (rec 730: 274 against 264) | the pipeline's code fails | stops, giving the counts |
 | The trial running when ViRMEn saved the log (`currentTrial`) | nothing: it isn't in the DB's trials | not written: it isn't in the behavior series either |
 | Regular and fixed matching both fail (rec 80) | only `iteration_idx_vector_from_virmen`: each trial's start pulse plus ViRMEn's logged times, marked lower accuracy | stops, unless `allow_virmen_borrowed` (`--allow-virmen-borrowed`), which converts with those vectors and records `vectors: virmen_borrowed` |
+| A OneBox trial with fewer pulses than logged iterations, every trial pulse there | nothing: the counts are off | estimates and flags the iterations without a pulse ("Missing OneBox pulses" below); `estimate_missing_pulses=False` (`--no-estimate-missing-pulses`) stops |
 | Sessions before 2021-06-01 (digital-word counter) | nothing: U19 refuses them | stops (rec 33) |
 
 ### Which lines
@@ -156,6 +157,31 @@ The repair didn't fill the gaps: it swapped long runs of good pulses for ViRMEn'
 ms from their pulses at stalls. Both sessions convert with `--allow-virmen-borrowed` (each trial's pulse plus ViRMEn's
 times, marked lower accuracy). Two of 888's mismatches were first-iteration pulses 6.20 and 7.42 ms ahead of their
 trial pulse; those are now assigned correctly, but the missing pulses remain.
+
+## Missing OneBox pulses
+
+Both sessions above, and nearly every OneBox session, lack a few iteration pulses: median 16 of about 190,000. The rig loses
+them. `nidaqPulseNewIteration.cpp` starts a thread per pulse, and all of them write one line; when the writes are held up,
+pulses overlap, and one that sets a line already high has no rise.
+
+`pulse_gaps.match_pulses` finds which iterations these are. In a trial the pulse follows ViRMEn's logged time by a nearly
+constant delay (99 % within 1.7 ms), except that a stall holds it up. The recorded pulses are matched to the logged
+iterations in order, by an exact least-cost match whose costs are how often pulses are early, late or lost in complete
+trials. A pulse too long or cut short marks a hold-up. Then:
+
+- Every recorded pulse keeps its measured time. Trials whose pulses all match the log aren't touched. A trial can also have the
+  right count and a gap, when it was given the next trial's first pulse; both trials are then matched again.
+- An iteration without a pulse gets its logged time plus its trial's usual delay, moved only as far as needed to stay
+  strictly between the measured pulses around it. A straight line between those would be wrong by the whole stall when
+  one of them was held up.
+- A trial's first iteration gets the time of the trial's own pulse, which the same call sends. The two are about 3.5 ms
+  apart, in either order, so no fixed offset does better.
+- The session is refused if a stretch lacks over 25 % of its pulses, if under 80 % of a trial's pulses are within 5 ms of
+  the log, if a trial has pulses to spare, if no whole trial gives the usual delay, or if the recording ends too early.
+
+`ephys_iteration_edges` says of each iteration where its time comes from (`time_source`), whether another match is at least
+1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). A pulse lost during a stall can be off by the
+whole stall. The correction in the file lists the estimated iterations. NIDQ sessions are never estimated.
 
 ## Units only
 

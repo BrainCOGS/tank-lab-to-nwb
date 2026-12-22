@@ -12,6 +12,8 @@ TABLE = "provisional_corrections"
 PROVISIONAL = "provisional"
 # Behavior sets the end of a session, so what is left out after it needs no confirmation.
 AFTER_BEHAVIOR = "accepted: after the end of behavior"
+# Missing OneBox pulses are estimated and flagged by a rule the lab settled on 2026-12-22.
+ESTIMATED = "accepted: missing OneBox pulses are estimated and flagged, by the rule settled on 2026-12-22"
 MEANINGS = {
     "what": "What was changed.",
     "count": "How many source values it changed or left out.",

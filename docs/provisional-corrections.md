@@ -27,6 +27,12 @@ With a probe cut:
 - The units table gets `obs_intervals`, which end at the cut.
 - Raw bands and the sync-edge table are refused, because they would include the damaged end.
 
+## Missing OneBox pulses
+
+Iterations whose pulse a OneBox lost get an estimated time and are flagged, by default. The `status` is `accepted: missing
+OneBox pulses are estimated and flagged, by the rule settled on 2026-12-22`. `--no-estimate-missing-pulses` refuses such a
+session. See [ephys-timing.md](ephys-timing.md#missing-onebox-pulses).
+
 ## What the file records
 
 Each correction is one line in `NWBFile.notes`, starting with `PROVISIONAL CORRECTION` if it is still to be confirmed and

@@ -297,10 +297,10 @@ def alignment_rows(sync, prepared=()):
     n_iterations = sum(np.asarray(e).size for e in sync.edges)
     seconds = np.concatenate(sync.iteration_seconds)
     rows = [
-        ("rule", "pulse per iteration, recording clock", RULE),
+        ("rule", "pulse per iteration, recording clock", RULE + (" EXCEPT the iterations the recording has no pulse for, whose times are estimated: see gaps.method." if sync.match is not None else "")),
         ("probe_clock", clock.probe_clock, PROBE_CLOCK_MEANING[clock.probe_clock]),
         ("iteration_time", sync.iteration_time, ITERATION_TIME_MEANING[sync.iteration_time]),
-        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
+        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "estimated_gaps": "Every recorded pulse times its iteration, as under regular, but the OneBox lost some: those iterations have no edge and an estimated time. See the gaps.* rows, and time_source in ephys_iteration_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
         ("sync.file", stream.bin_path.name, f"The {stream.kind} file whose lines carry ViRMEn's trial and iteration signals and the 1 Hz sync wave. Its first sample is t = 0."),
         *_line_rows(sync.lines),
         ("sync.rate", repr(stream.rate), f"Its calibrated rate from the meta file ({'niSampRate' if stream.kind == 'nidq' else 'obSampRate'}), which divides the indices. The DB stores it rounded to a float, which the pipeline didn't compute with."),
@@ -313,6 +313,7 @@ def alignment_rows(sync, prepared=()):
         ("iterations.with_edge", str(n_edges), "Of those, iterations whose index sits at an edge of the line."),
         ("iterations.first_time", repr(float(seconds[0])), "The first iteration's time in this file: when behavior began in the recording."),
         ("iterations.last_time", repr(float(seconds[-1])), "The last iteration's time."),
+        *_gap_rows(sync.match),
         ("between_iterations", "interpolated", "A time that isn't an iteration's, such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its distance from the first or last one outside them (VirmenDataInterface's rule). Trials the pipeline didn't sync, or with a different iteration count, stop the conversion."),
     ]
     for name, sync_fit in clock.probes.items():
@@ -354,6 +355,27 @@ def alignment_rows(sync, prepared=()):
     return rows
 
 
+GAP_METHOD = (
+    "In a trial the pulse follows ViRMEn's logged time by a nearly constant delay, except that a stall after the logging holds it up. The recorded pulses are matched "
+    "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost in complete trials, a pulse of odd length being where writes were held up. "
+    "An iteration left without a pulse is timed at its logged time plus its trial's usual delay, moved only as far as needed to stay strictly between its measured neighbours; a trial's first iteration "
+    "is timed at the trial's own pulse, which the same call sends. Pulses are never moved."
+)
+
+
+def _gap_rows(match):
+    if match is None:
+        return []
+    missing, error = match.missing, match.possible_error
+    return [
+        ("gaps.method", "least-cost match to ViRMEn's logged times", GAP_METHOD),
+        ("gaps.estimated", str(int(missing.sum())), "Iterations with no recorded pulse, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
+        ("gaps.estimated_from_trial_pulse", str(int(match.from_trial_pulse.sum())), "Of those, a trial's first iteration, estimated at the trial's own pulse. In complete trials the two are 3.5 ms apart in the median and 7.6 ms in 99.9 %, in either order."),
+        ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/100 as likely (uncertain in ephys_iteration_edges)."),
+        ("gaps.possible_error_ms", f"median {np.median(error[missing]) * 1e3:.1f}, largest {error[missing].max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges). It is largest before a ViRMEn stall, during which the lost pulse can have come at any time."),
+    ]
+
+
 LINE_MEANING = {
     "source": "Where the trial and iteration pulses were read: digital (bits of the digital word) or analog (OneBox XA inputs over a threshold).",
     "trial": "The channel carrying a pulse at each trial's start.",
@@ -392,6 +414,19 @@ def sorting_rows(probe, how):
     return rows
 
 
+def _gap_columns(match):
+    if match is None:
+        return []
+    source = np.full(match.seconds.size, "measured pulse", dtype=object)
+    source[match.missing] = "ESTIMATED from the log"
+    source[match.from_trial_pulse] = "ESTIMATED at the trial pulse"
+    return [
+        ("time_source", "Where time comes from: this iteration's own measured pulse, or an ESTIMATE because the recording has no pulse for it (gaps.method in ephys_sync_alignment).", source),
+        ("uncertain", "True if another match of pulses to iterations is nearly as good and gives this iteration another pulse, or none.", match.uncertain),
+        ("possible_error", "Seconds time could be off by, for an estimated or uncertain iteration; 0 for the others, whose pulse was measured.", match.possible_error),
+    ]
+
+
 def _add_ecephys_tables(nwbfile, sync, prepared):
     module = nwbfile.create_processing_module("ecephys", "How behavior and spikes were put on the recording's clock, and what sorted the spikes.")
     module.add(_rows_table("ephys_sync_alignment", "How the behavior and the ephys streams were put on one clock, and how far to trust it.", alignment_rows(sync, prepared)))
@@ -408,9 +443,10 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         ("trial", "1-based trial in session order (the trials table's row + 1).", trial),
         ("iteration", "1-based iteration within the trial.", iteration),
         ("pipeline_index", "The sample index the pipeline stores for this iteration (BehaviorSync.sync_data iteration_idx_vector).", index),
-        ("edge_sample", "Sample of the sync stream where the line changed for this iteration, or -1 if the pipeline borrowed this index from ViRMEn's times.", edge),
+        ("edge_sample", "Sample of the sync stream where the line changed for this iteration, or -1 if there is no such edge: the iteration's pulse wasn't recorded or, where ephys_sync_alignment's vectors say so, its index is borrowed from ViRMEn's times. Its time is then not a measurement.", edge),
         ("edge_time", "The edge's time in this file (half a sample before its first high sample), NaN if there's no edge.", edge_time),
         ("time", "The iteration's time in this file, by ephys_sync_alignment's iteration_time: the behavior frames' timestamps.", np.concatenate(sync.iteration_seconds)),
+        *_gap_columns(sync.match),
         *[(f"time_on_{name}", f"The same time on {name}'s own clock: seconds since the first sample of its AP file by sample / imSampRate, through the inverse of its sync map (ephys_sync_maps). Compare spike_times.npy / imSampRate with it.", np.concatenate(sync.iteration_seconds_on_probe(name))) for name in sync.probe_streams],
     ]))
     knot_probe, knot_seconds, knot_values = [], [], []
