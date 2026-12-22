@@ -37,7 +37,7 @@ from u19_alignment.ephys.clock import (
     probe_sync,
 )
 
-from ..corrections import Correction
+from ..corrections import AFTER_BEHAVIOR, Correction
 from ..virmen.interface import aligned_session
 from ..virmen.loader import load_log, ran_trials, records
 from ..virmen.session import normalize_log
@@ -233,7 +233,7 @@ def read_probe_sync_edges(ap_bin, windows):
 
 @dataclass(frozen=True)
 class ProbeCut:
-    """Where a probe's AP file stops being used, because it is damaged from there on. A provisional correction."""
+    """Where a probe's AP file stops being used, because it is damaged from there on."""
 
     sample: int  # first sample left out
     reason: str
@@ -346,7 +346,7 @@ def build_session_sync(
     behavior_lines=None,
     probe_cuts=None,
     round_float32=None,
-    drop_unlogged_pulses=False,
+    drop_unlogged_pulses=True,
 ):
     """Build the clock of one session from its raw folder and behavior log, by the lab's rule. See docs/ephys-timing.md.
 
@@ -356,10 +356,12 @@ def build_session_sync(
     `behavior_lines` (a BehaviorLines or a dict of its fields) says where the trial and iteration pulses are, when the
     default (U19's choice from the meta file) is wrong for the rig.
 
-    Three provisional corrections, all off by default. `probe_cuts`, {probe: (sample, reason)}, uses a probe damaged near its
+    Two corrections are off by default. `probe_cuts`, {probe: (sample, reason)}, uses a probe damaged near its
     end only before that sample: later sync edges and spikes are left out, and later iterations have no time on that probe.
-    `round_float32` is normalize_log's. `drop_unlogged_pulses` is for a log that stops before the recording does: the last
-    trial's pulses after its last logged iteration are left out, if every other pulse matches the log.
+    `round_float32` is normalize_log's.
+    The end of behavior is the end of the session: if the log stops before the recording does, the last trial's pulses
+    after its last logged iteration are left out and noted, provided every other pulse matches the log.
+    `drop_unlogged_pulses=False` refuses such a session instead.
     """
     session_folder = Path(session_folder)
     if isinstance(log_path, (str, Path)):
@@ -379,9 +381,9 @@ def build_session_sync(
     if not trials:
         raise SessionSyncError(f"{log_path}: no saved trials")
     unlogged = np.zeros(0, dtype=np.int64)
-    if drop_unlogged_pulses:
-        iteration_line, unlogged = _without_unlogged_pulses(trial_line, iteration_line, sync_stream.rate, trials)
     try:
+        if drop_unlogged_pulses:
+            iteration_line, unlogged = _without_unlogged_pulses(trial_line, iteration_line, sync_stream.rate, trials)
         result = pulses.pipeline_sync(trial_line, iteration_line, sync_stream.rate, behavior_time_vector(trials))
     except (IndexError, ValueError) as error:
         n_pulses = pulses.get_idx_trial_start(trial_line)[0].size
@@ -443,6 +445,7 @@ def build_session_sync(
             f"the last iteration pulses of trial {len(trials)}, the last one, were left out: the log holds {trials[-1][1].size} iterations of it and the recording {trials[-1][1].size + unlogged.size} pulses. The pulses left out run from {first:.6f} s to {last:.6f} s in this file, and no behavior is known there. Every logged iteration keeps its measured pulse",
             f"{unlogged.size} pulses",
             "the behavior log stops before the recording does. Every earlier trial has one pulse per logged iteration, and this trial's first pulses follow its logged times",
+            AFTER_BEHAVIOR,
         ))
     return SessionSync(clock, session, sync_stream, streams, result, vectors, iteration_time, indices, edges, seconds, trials, paired, shift, start, lines, cuts)
 

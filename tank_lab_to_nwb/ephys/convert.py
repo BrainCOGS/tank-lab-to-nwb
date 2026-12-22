@@ -13,7 +13,7 @@ from pynwb import NWBHDF5IO
 from pynwb.misc import Units
 from u19_alignment.ephys.pulses import pipeline_index_lag
 
-from ..corrections import Correction, record_corrections
+from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, record_corrections, Correction
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
 from .probe import add_probe_electrodes, raw_channels
 from .sorting import read_sorting
@@ -211,6 +211,7 @@ def cut_corrections(sync, prepared):
             "Behavior is complete. Per-unit metrics and labels are the sorter's, from the whole file",
             f"{probe.dropped} spikes",
             cut.reason,
+            PROVISIONAL if lost else AFTER_BEHAVIOR,
         ))
     return corrections
 
@@ -345,7 +346,7 @@ def alignment_rows(sync, prepared=()):
         ]
     for name, cut in sync.probe_cuts.items():
         rows += [
-            (f"{name}.cut_sample", str(cut.sample), "PROVISIONAL: the first sample of this probe's AP file left out. Nothing of the probe is used from there on; see provisional_corrections in scratch."),
+            (f"{name}.cut_sample", str(cut.sample), "The first sample of this probe's AP file left out. Nothing of the probe is used from there on; see provisional_corrections in scratch."),
             (f"{name}.cut_reason", cut.reason, "Why the probe was cut."),
         ]
     if sync.shift_microseconds:

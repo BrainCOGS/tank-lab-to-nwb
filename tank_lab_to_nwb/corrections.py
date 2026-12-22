@@ -1,4 +1,4 @@
-"""Provisional corrections: changes to the source data made only when asked for, and written into the NWB file.
+"""Corrections: source data changed or left out while converting, and written into the NWB file.
 
 Each is a Correction. `record_corrections` puts it in the file twice: as a line of NWBFile.notes, and as a row of the
 `provisional_corrections` table in scratch.
@@ -9,11 +9,14 @@ from dataclasses import astuple, dataclass, fields
 import numpy as np
 
 TABLE = "provisional_corrections"
+PROVISIONAL = "provisional"
+# Behavior sets the end of a session, so what is left out after it needs no confirmation.
+AFTER_BEHAVIOR = "accepted: after the end of behavior"
 MEANINGS = {
     "what": "What was changed.",
     "count": "How many source values it changed or left out.",
     "why": "Why.",
-    "status": "provisional: made on request while converting, and not yet confirmed by the data's owner.",
+    "status": "provisional: made on request while converting, and not yet confirmed by the data's owner; accepted: needs no confirmation, for the reason given.",
 }
 
 
@@ -22,10 +25,11 @@ class Correction:
     what: str
     count: str
     why: str
-    status: str = "provisional"
+    status: str = PROVISIONAL
 
     def __str__(self):
-        return f"PROVISIONAL CORRECTION, to be confirmed: {self.what} ({self.count}). Why: {self.why}"
+        kind = "PROVISIONAL CORRECTION, to be confirmed" if self.status == PROVISIONAL else f"CORRECTION ({self.status})"
+        return f"{kind}: {self.what} ({self.count}). Why: {self.why}"
 
 
 def record_corrections(nwbfile, corrections):
@@ -49,7 +53,7 @@ def record_corrections(nwbfile, corrections):
     nwbfile.add_scratch(
         DynamicTable(
             name=TABLE,
-            description="Changes to the source data made on request while converting, each to be confirmed.",
+            description="Source data changed or left out while converting. `status` says which rows are still to be confirmed.",
             columns=columns,
             id=list(range(len(rows))),
         )

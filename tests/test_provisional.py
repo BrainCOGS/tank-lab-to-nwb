@@ -1,5 +1,5 @@
-"""Opt-in provisional corrections: a probe cut before its damaged end, pulses after the log's last iteration left out,
-float64 values rounded to float32, and mask pixels outside the frame trimmed. Each is refused by default and leaves a note in the file. Synthetic data only."""
+"""Corrections: a probe cut before its damaged end, pulses after the log's last iteration left out, float64 values rounded
+to float32, and mask pixels outside the frame trimmed. Each leaves a note in the file. All but the pulses are refused by default. Synthetic data only."""
 
 import json
 
@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from pynwb import NWBHDF5IO, validate
 
+from tank_lab_to_nwb.corrections import AFTER_BEHAVIOR
 from tank_lab_to_nwb.ephys.companions import companions_of
 from tank_lab_to_nwb.ephys.convert import build_ephys_nwbfile
 from tank_lab_to_nwb.ephys.convert_session import convert, probe_cuts_of, session_parser
@@ -115,6 +116,24 @@ def test_a_cut_probe_drops_and_counts_later_spikes(session, named_log):
     assert not (errors[0] if isinstance(errors, tuple) else errors)
 
 
+def test_a_cut_after_the_end_of_behavior_needs_no_confirmation(session, named_log):
+    sync = build_session_sync(session["raw"], named_log)
+    cut = int((sync.iteration_seconds_on_probe("imec0")[-1][-1] + 0.05) * IMEC_RATE)
+    assert cut < sync.probe_streams["imec0"].n_samples
+    path = convert(
+        named_log,
+        session["raw"],
+        session["tmp"] / "out",
+        {"imec0": session["sorter"]},
+        raw_bands=(),
+        sync_edges=False,
+        probe_cuts={"imec0": (cut, "samples lost")},
+    )
+    notes, table = _notes(path)
+    assert "PROVISIONAL" not in notes and "samples lost" in notes
+    assert table["status"].tolist() == [AFTER_BEHAVIOR]
+
+
 def test_laser_pulses_past_a_cut_have_no_probe_time(laser_session):
     from tank_lab_to_nwb.ephys.session import ProbeCut
     from dataclasses import replace
@@ -165,28 +184,29 @@ def _short(schedule, trial, keep):
     return [(start, times[:keep] if t == trial else times) for t, (start, times) in enumerate(schedule)]
 
 
-def test_pulses_after_the_log_ends_are_refused_by_default(rig1):
+def test_pulses_after_the_log_ends_can_be_refused(rig1):
     log = _log(_short(rig1["schedule"], len(rig1["schedule"]) - 1, 40))
     with pytest.raises(SessionSyncError, match="pulse matching fails"):
-        build_session_sync(rig1["raw"], log, **ANALOG)
+        build_session_sync(rig1["raw"], log, drop_unlogged_pulses=False, **ANALOG)
 
 
-def test_pulses_after_the_log_ends_are_left_out_when_asked(rig1):
+def test_pulses_after_the_log_ends_are_left_out(rig1):
     schedule, last = rig1["schedule"], len(rig1["schedule"]) - 1
     whole = build_session_sync(rig1["raw"], _log(schedule), **ANALOG)
-    sync = build_session_sync(rig1["raw"], _log(_short(schedule, last, 40)), drop_unlogged_pulses=True, **ANALOG)
+    sync = build_session_sync(rig1["raw"], _log(_short(schedule, last, 40)), **ANALOG)
     assert sync.vectors == "regular"
     expected = [t[:40] if i == last else t for i, t in enumerate(whole.iteration_seconds)]
     assert all(np.array_equal(a, b) for a, b in zip(sync.iteration_seconds, expected, strict=True))
     (correction,) = sync.session.corrections
     assert correction.count == f"{schedule[last][1].size - 40} pulses"
+    assert correction.status == AFTER_BEHAVIOR and "PROVISIONAL" not in str(correction)
     assert f"trial {last + 1}" in correction.what and "40 iterations" in correction.what
 
 
 def test_only_the_last_trials_extra_pulses_are_left_out(rig1):
     # An earlier trial that lost iterations isn't a log that stopped early.
     with pytest.raises(SessionSyncError, match="pulse matching fails"):
-        build_session_sync(rig1["raw"], _log(_short(rig1["schedule"], 1, 40)), drop_unlogged_pulses=True, **ANALOG)
+        build_session_sync(rig1["raw"], _log(_short(rig1["schedule"], 1, 40)), **ANALOG)
 
 
 def test_extra_pulses_inside_the_last_trial_are_still_refused(rig1):
@@ -195,18 +215,18 @@ def test_extra_pulses_inside_the_last_trial_are_still_refused(rig1):
     start, times = schedule[-1]
     schedule[-1] = (start, np.delete(times, slice(20, 30)))
     with pytest.raises(SessionSyncError, match="pulse matching fails"):
-        build_session_sync(rig1["raw"], _log(schedule), drop_unlogged_pulses=True, **ANALOG)
+        build_session_sync(rig1["raw"], _log(schedule), **ANALOG)
 
 
 def test_no_pulse_is_left_out_of_a_complete_log(rig1):
-    sync = build_session_sync(rig1["raw"], _log(rig1["schedule"]), drop_unlogged_pulses=True, **ANALOG)
+    sync = build_session_sync(rig1["raw"], _log(rig1["schedule"]), **ANALOG)
     assert sync.session.corrections == []
 
 
 def test_unlogged_pulses_from_the_command_line():
     arguments = ["log.mat", "raw", "out", "imec0=ks"]
-    assert session_parser().parse_args(arguments).drop_unlogged_pulses is False
-    assert session_parser().parse_args([*arguments, "--drop-unlogged-pulses"]).drop_unlogged_pulses is True
+    assert session_parser().parse_args(arguments).drop_unlogged_pulses is True
+    assert session_parser().parse_args([*arguments, "--no-drop-unlogged-pulses"]).drop_unlogged_pulses is False
 
 
 # ---- float64 rounded to float32 ----

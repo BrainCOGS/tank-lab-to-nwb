@@ -75,7 +75,7 @@ def _kind(raw_bands):
 
 
 def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata=None, name=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None, drop_unlogged_pulses=False):
+            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None, drop_unlogged_pulses=True):
     """Convert, verify and report, and return the path of the file. See docs/ephys-timing.md for the two clock choices.
 
     `raw_bands` ("ap", "lf") are written from `raw_from` (default `raw_folder`) with the sync edges; see docs/ephys-raw.md.
@@ -93,14 +93,14 @@ def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata
 
 
 def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, metadata=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None, drop_unlogged_pulses=False):
+                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None, drop_unlogged_pulses=True):
     """What `convert` does, writing exactly `path` (its folder must exist), with the report beside it as `<stem>.report.json`.
 
     `sync_timestamps`, per-iteration times computed elsewhere (such as the DB's), are checked against the iteration
     times recomputed from the raw sync file: SyncTimestampsError if they disagree, before anything is written; the
     report's "sync_timestamps" entry if they agree. They never set a time in the file.
 
-    `probe_cuts`, `round_float32` and `drop_unlogged_pulses` are build_session_sync's provisional corrections, off by default and noted in the file.
+    `probe_cuts`, `round_float32` and `drop_unlogged_pulses` are build_session_sync's corrections, noted in the file.
     """
     path = Path(path)
     if probe_cuts and (tuple(raw_bands or ()) or sync_edges):
@@ -238,9 +238,9 @@ def session_parser():
     parser.add_argument("--legacy-spikebehav", type=Path, help="Ryan's SpikeBehavTSs.mat: his iteration times as the legacy_itertime column.")
     parser.add_argument("--legacy-sync-data", type=Path, help="Ryan's sync_data.mat: each iteration's first sample as the legacy_sync_data_sample column.")
     parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of obAiRangeMax (OneBox) or niAiRangeMax (NIDQ).")
-    parser.add_argument("--cut-probe", nargs=3, action="append", default=[], metavar=("PROBE", "SAMPLE", "REASON"), help="PROVISIONAL: use a probe damaged near its end only before this sample of its AP file. Needs --raw-bands (empty) and --no-sync-edges.")
+    parser.add_argument("--cut-probe", nargs=3, action="append", default=[], metavar=("PROBE", "SAMPLE", "REASON"), help="Use a probe damaged near its end only before this sample of its AP file. Needs --raw-bands (empty) and --no-sync-edges.")
     parser.add_argument("--round-float32", type=float, metavar="LIMIT", help="PROVISIONAL: round float64 log values to their declared float32, refusing any change over LIMIT (in the field's own unit).")
-    parser.add_argument("--drop-unlogged-pulses", action="store_true", help="PROVISIONAL: for a log that stops before the recording does, leave out the last trial's pulses after its last logged iteration. Refused unless every other pulse matches the log.")
+    parser.add_argument("--drop-unlogged-pulses", action=argparse.BooleanOptionalAction, default=True, help="For a log that stops before the recording does, leave out the last trial's pulses after its last logged iteration, if every other pulse matches the log. With --no-drop-unlogged-pulses such a session is refused.")
     return parser
 
 
