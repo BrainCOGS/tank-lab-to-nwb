@@ -14,6 +14,10 @@ PROVISIONAL = "provisional"
 AFTER_BEHAVIOR = "accepted: after the end of behavior"
 # Missing OneBox pulses are estimated and flagged by a rule the lab settled on 2026-12-22.
 ESTIMATED = "accepted: missing OneBox pulses are estimated and flagged, by the rule settled on 2026-12-22"
+# A log without numTrials gets the number of its trials that ended (virmen.session.derived_num_trials).
+DERIVED = "accepted: follows from the log itself, by a rule checked on logs that hold the value"
+# A sorting whose files don't name their input is judged against the raw voltage, with limits set on known right and wrong pairs.
+RAW_VOLTAGE = "accepted: judged by the raw-voltage check, whose numbers are in processing/ecephys/raw_voltage_check_<probe>"
 MEANINGS = {
     "what": "What was changed.",
     "count": "How many source values it changed or left out.",

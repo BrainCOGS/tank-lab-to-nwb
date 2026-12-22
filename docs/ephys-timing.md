@@ -220,6 +220,24 @@ the raw file's sample 0: its DB parameters trim nothing, and on S3 the CatGT sor
 (1053, 1054) put spikes at the same samples (nearest-spike offset peaks at 0 with ±1–2 samples of detection jitter,
 99.99 % within 2 ms).
 
+### When the sorter's files don't say
+
+Some older folders name no input and no length. Then the raw voltage decides (`ephys/raw_evidence.py`; `--no-raw-voltage-check`
+refuses such a sorting as before). In five 20 s windows from start to end, the voltage at each of the 20 largest units is
+projected on the unit's template and averaged at its spike times, moved by every lag up to 300 samples to each side. In every
+window at least 60 % of the units, and at least 10 units, must have their largest average within 3 samples of their spike times.
+A probe that fails has its units left out; the session is refused if none is left. A sorting whose recorded length
+disagrees with the raw file is refused without looking. A cut probe with spikes past the end of its file is judged the same way.
+
+The limits come from 39 sortings of 32 sessions (Kilosort 2 to 4). Of the 38 known or believed to be right, 34 pass. Two of the others
+fade for part of the recording, and two have no spikes left in the last window, after behavior ended. The 39th, long known
+to be of another recording, has no spikes at its times. Against 263 deliberately wrong pairs (sample 0 moved by 5, 20, 60,000 or
+-3,000,000 samples, another session's sorting, another probe's) no window passed: the most was 45 % of the units.
+
+Because every window has to pass, a weak stretch of a right sorting also fails. A sample 0 that is wrong by 3 samples (0.1 ms) or
+less isn't noticed. The numbers are in the file: `raw_voltage_check_<probe>` in `processing/ecephys`, a row of
+`provisional_corrections`, and `sample_origin_check` in `sorting_<probe>`.
+
 ## How far to trust it
 
 | Source | Size | Seen in the file as |

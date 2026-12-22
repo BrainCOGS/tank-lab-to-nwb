@@ -13,9 +13,10 @@ from pynwb import NWBHDF5IO
 from pynwb.misc import Units
 from u19_alignment.ephys.pulses import pipeline_index_lag
 
-from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, record_corrections, Correction
+from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, RAW_VOLTAGE, Correction, record_corrections
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
-from .probe import add_probe_electrodes, raw_channels
+from .probe import add_probe_electrodes, probe_geometry, raw_channels
+from .raw_evidence import METHOD, check_raw_voltage
 from .sorting import read_sorting
 
 # Allen's term for the whole brain, the most these files can honestly claim; the pipeline's probe locations aren't used yet.
@@ -29,6 +30,10 @@ TIME_MEANING = (
 
 class SampleOriginError(ValueError):
     """The sorted samples can't be shown to start where the raw AP file starts."""
+
+
+class UnrecordedOriginError(SampleOriginError):
+    """The sorter's files don't settle it, but don't contradict it either: the raw voltage can (raw_evidence.py)."""
 
 
 @dataclass(frozen=True)
@@ -124,11 +129,14 @@ def _rows_table(name, description, rows):
     ])
 
 
-def check_sample_origin(sorted_probe, stream):
-    """Refuse a sorting whose sample 0 can't be shown to be sample 0 of the raw AP file. Returns how it was shown."""
+def check_sample_origin(sorted_probe, stream, cut=False):
+    """Refuse a sorting whose sample 0 can't be shown to be sample 0 of the raw AP file. Returns how it was shown.
+
+    With `cut`, the probe's spikes near the end of its file are left out on request, so spikes past the end are a reason
+    to look at the raw voltage (UnrecordedOriginError), not to refuse."""
     origin, bounds = sorted_probe.sample_origin, sorted_probe.n_sorted_samples
     if origin.startswith("unknown") and bounds is None:
-        raise SampleOriginError(f"{sorted_probe.folder}: nothing says which binary was sorted or how many samples it had, so its spike samples can't be put on the raw file's clock")
+        raise UnrecordedOriginError(f"{sorted_probe.folder}: nothing says which binary was sorted or how many samples it had, so its spike samples can't be put on the raw file's clock")
     if bounds is not None and not bounds[0] <= stream.n_samples <= bounds[1]:
         told = f"{bounds[0]} samples" if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]} samples"
         raise SampleOriginError(f"{sorted_probe.folder}: the sorter read {told}, but {stream.bin_path.name} has {stream.n_samples}. A trimmed or concatenated input moves sample 0, and nothing here says by how much.")
@@ -138,7 +146,8 @@ def check_sample_origin(sorted_probe, stream):
         over, allowed = last - (stream.n_samples - 1), sorted_probe.padded_end_samples
         if allowed is None or over > allowed:
             limit = "" if allowed is None else f"; Kilosort 4 can time a spike at most nt0min = {allowed} samples past the end"
-            raise SampleOriginError(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples){limit}")
+            kind = UnrecordedOriginError if cut else SampleOriginError
+            raise kind(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples){limit}")
         n_past = sum(int(np.count_nonzero(train >= stream.n_samples)) for train in sorted_probe.spike_samples)
         past = (f"; {n_past} spike{'s' if n_past != 1 else ''} up to {over} samples past the end of the file kept as sorted: Kilosort 4 fills its last "
                 f"batch by holding the last sample and times a spike at its template's trough, nt0min = {allowed} samples into a template that starts in the file")
@@ -160,16 +169,49 @@ def probe_spike_times(folder, to_seconds, stop=None):
     return to_seconds(samples if stop is None else samples[samples < stop])
 
 
-def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
-    """Read each probe's sorting, add its electrodes, and put its spikes on the file's clock. `sorter_folders` maps probe name to folder."""
-    prepared = []
+@dataclass(frozen=True)
+class OriginEvidence:
+    """A probe whose sorting doesn't show where its sample 0 is, and what the raw voltage said about it."""
+
+    probe: str
+    folder: Path
+    why: str  # what the sorter's files leave open
+    verdict: object  # raw_evidence.Verdict
+    units: int
+    spikes: int
+
+
+def _origin(sorted_probe, stream, cut, raw_voltage_check):
+    """`cut` is the probe's ProbeCut or None. Returns (how sample 0 was shown, OriginEvidence or None). `how` is None if the raw voltage doesn't show it."""
+    try:
+        return check_sample_origin(sorted_probe, stream, cut is not None), None
+    except UnrecordedOriginError as error:
+        if not raw_voltage_check:
+            raise
+        why = str(error)
+    channels = raw_channels(probe_geometry(stream.bin_path), sorted_probe.channel_map, sorted_probe.channel_positions)[0]
+    verdict = check_raw_voltage(sorted_probe.folder, stream if cut is None else replace(stream, n_samples=cut.sample), channels)
+    evidence = OriginEvidence(stream.bin_path.name.split(".")[-3], sorted_probe.folder, why, verdict, sorted_probe.unit_ids.size, sorted_probe.n_spikes)
+    return f"the raw voltage, because the sorter's files leave it open ({why}). {verdict}; see raw_voltage_check_{evidence.probe}" if verdict.holds else None, evidence
+
+
+def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None, raw_voltage_check=True, evidence=None):
+    """Read each probe's sorting, add its electrodes, and put its spikes on the file's clock. `sorter_folders` maps probe name to folder.
+
+    `raw_voltage_check` lets the raw voltage settle a sample 0 the sorter's files leave open. A probe it doesn't settle is
+    left out; SampleOriginError if that leaves none. The `evidence` list, if given, gets every OriginEvidence."""
+    prepared, judged = [], []
     iterations = np.concatenate(sync.iteration_seconds)
     for name, folder in sorter_folders.items():
         if name not in sync.probe_streams:
             raise KeyError(f"{folder}: sorted probe {name} has no raw AP file in the session folder")
         stream = sync.probe_streams[name]
         sorted_probe = read_sorting(folder, (bombcell_folders or {}).get(name))
-        how = check_sample_origin(sorted_probe, stream)
+        how, found = _origin(sorted_probe, stream, sync.probe_cuts.get(name), raw_voltage_check)
+        if found is not None:
+            judged.append(found)
+        if how is None:
+            continue
         electrodes = add_probe_electrodes(nwbfile, stream.bin_path, location=LOCATION)
         channels, channel_source, difference, offset = raw_channels(electrodes, sorted_probe.channel_map, sorted_probe.channel_positions)
         position_check = (difference, offset, channel_source)
@@ -194,7 +236,34 @@ def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
         times_of = partial(probe_spike_times, sorted_probe.folder, lambda samples, name=name, rate=rate: sync.clock.probe_samples_to_session(name, samples, rate=rate), stop)
         observed = tuple(sync.clock.probe_samples_to_session(name, [0, sync.used_samples(name)], rate=rate))
         prepared.append((ProbeUnits(name, sorted_probe, electrodes, times_of, counts, position_check, stream.rate, peak, departure, observed, sorted_spikes - int(counts.sum())), how))
+    if not prepared and judged:
+        raise SampleOriginError(" ".join(f"{e.why}. The raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}." for e in judged))
+    if evidence is not None:
+        evidence += judged
     return prepared
+
+
+def origin_corrections(evidence):
+    """What the raw voltage settled, or didn't, for the file."""
+    return [
+        Correction(f"{e.probe}'s sorting was taken as made from this recording because its spikes fit the raw voltage", f"{e.units} units, {e.spikes} spikes", f"{e.why}. {e.verdict}", RAW_VOLTAGE)
+        if e.verdict.holds else
+        Correction(f"{e.probe}'s units were left out", f"{e.units} units, {e.spikes} spikes", f"{e.why}, and the raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}", RAW_VOLTAGE)
+        for e in evidence
+    ]
+
+
+def _evidence_table(e):
+    w = e.verdict.windows
+    return _table(f"raw_voltage_check_{e.probe}", (
+        f"Does {e.probe}'s sorting belong to this recording? {'Yes' if e.verdict.holds else 'NOT SHOWN, so its units were left out'}. {METHOD} {e.verdict.limits} Sorter folder: {e.folder}."), [
+        ("start_sample", "First sample of the window in the AP file.", np.array([x.start for x in w])),
+        ("stop_sample", "End of the window, not included.", np.array([x.stop for x in w])),
+        ("units_tested", "The window's largest units with enough spikes.", np.array([x.units for x in w])),
+        ("units_at_spike_times", "Of those, units whose average peaks at their spike times.", np.array([x.found for x in w])),
+        ("median_lag", "Median over units of where the average peaks, in samples after the spike time.", np.array([x.lag for x in w])),
+        ("median_strength", "Median over units of the average at the spike times, in standard errors.", np.array([x.strength for x in w])),
+    ])
 
 
 def cut_corrections(sync, prepared):
@@ -476,7 +545,7 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         module.add(_rows_table(f"sorting_{probe.name}", f"What sorted {probe.name}, from which input, and which files were read.", sorting_rows(probe, how)))
 
 
-def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
+def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None, raw_voltage_check=True):
     """The NWB file for behavior with sorted units, ready to write.
 
     `companions` (a companions.Companions) adds the laser gate, GLM-HMM states and legacy timing it names; what they
@@ -492,10 +561,13 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
         "session_description": f"ViRMEn behavior of {sync.session.lab_meta.get('experiment_name', 'an unnamed experiment')} with spike-sorted Neuropixels units, both on the ephys recording's clock.",
     }
     nwbfile = build_nwbfile(sync.session, {**placeholder, **(metadata or {})})
-    prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders)
+    evidence = []
+    prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders, raw_voltage_check, evidence)
     add_units(nwbfile, prepared, with_observed=bool(sync.probe_cuts))
-    record_corrections(nwbfile, cut_corrections(sync, prepared))
+    record_corrections(nwbfile, [*cut_corrections(sync, prepared), *origin_corrections(evidence)])
     _add_ecephys_tables(nwbfile, sync, prepared)
+    for found in evidence:
+        nwbfile.processing["ecephys"].add(_evidence_table(found))
     if companions:
         from .companions import add_companions
 
@@ -512,8 +584,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     return nwbfile, prepared
 
 
-def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
-    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes)
+def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None, raw_voltage_check=True):
+    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes, raw_voltage_check=raw_voltage_check)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(nwbfile)
     return prepared
