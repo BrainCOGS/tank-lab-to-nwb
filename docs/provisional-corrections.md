@@ -10,6 +10,9 @@ change is acceptable. Each is off by default and has to be asked for.
 | Mask trimming | `trim_masks=True` in `imaging.convert_suite2p` | `--trim-masks` | Drops the mask pixels of a `suite2pout.mat` that lie outside the image. The ROIs, traces and whole-ROI statistics stay as exported |
 | Counter order | `restore_counter_order=True` in `ephys.convert_session` | `--restore-counter-order` | Converts a NIDQ session whose iteration counter was recorded once per iteration but with values out of order. Every iteration keeps a measured time, and those out of order are flagged with their possible error |
 
+One more choice is recorded elsewhere: `--packets FIRST:STOP` aligns an imaging recording on some of its packets, for example
+when it spans two logs. See [imaging-timing.md](imaging-timing.md); the alignment row `fit.packet_range` records it.
+
 ## After the end of behavior
 
 The end of behavior is the end of the session. What goes wrong later needs no confirmation, and its `status` is
