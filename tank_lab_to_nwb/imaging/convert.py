@@ -1,7 +1,7 @@
 """Write raw two-photon TIFFs and their ViRMEn log to one NWB file, on one clock. Nothing here uploads."""
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -443,9 +443,14 @@ def alignment_summary(prepared):
 
 
 def conversion_report(prepared):
-    """The alignment and what happened to every log field. The trial in progress counts as dropped unless it was written."""
+    """The alignment, what happened to every log field, and the log's corrections if any, as the file's table has them.
+
+    The trial in progress counts as dropped unless it was written.
+    """
     report = dict(alignment=alignment_summary(prepared), coverage=prepared.session.coverage.as_dict(), sentinels=SENTINELS)
     if prepared.in_progress:
         report["coverage"]["dropped"].pop("log.currentTrial", None)
         report["coverage"]["dropped"].pop("log.currentIt", None)
+    if prepared.session.corrections:
+        report["corrections"] = [asdict(correction) for correction in prepared.session.corrections]
     return report
