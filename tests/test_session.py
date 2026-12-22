@@ -563,6 +563,22 @@ class TestStimulusPairs:
         with pytest.raises(ConversionError, match="row 0: .*Sa/Sb"):
             _normalize(make_log([make_block(trial)]))
 
+    @pytest.mark.parametrize("width,has_pair", [(4, True), (7, False), (8, False)])
+    def test_legacy_pair_table_is_kept_without_a_typed_link(self, width, has_pair):
+        trial = self._trial(1.0, 1)
+        trial["stimulusTable"] = trial["stimulusTable"][:, :width]
+        if not has_pair:
+            del trial["pairNum"]
+        session = _normalize(make_log([make_block(trial)]))
+        assert not session.stimulus_pairs
+        assert "stimulus_pair" not in _names(session.trials)
+        settings = {key: json.loads(value) for key, value, _ in session.settings if key.endswith(".stimulusTable")}
+        rows = settings["log.block(1).trial(1).stimulusTable"]
+        assert [len(row) for row in rows] == [width, width]
+        assert rows[0][2:4] == ["L", [[3.0]]]
+        assert "derived.trial.stimulus_pair" in session.coverage.omitted
+        assert ("pairNum" in _names(session.trials)) == has_pair
+
     def test_session_without_a_table_has_no_pairs(self):
         assert _normalize(make_log()).stimulus_pairs == []
 

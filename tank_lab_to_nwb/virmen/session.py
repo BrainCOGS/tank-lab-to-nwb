@@ -756,9 +756,22 @@ class _Normalizer:
             previous, own_before = ticks, own if ok else 0
         return {row: tuple(np.concatenate(part) for part in zip(*parts)) for row, parts in found.items()}
 
+    @staticmethod
+    def _legacy_stimulus_table(trial):
+        table = trial.get("stimulusTable")
+        return (
+            isinstance(table, np.ndarray) and table.ndim == 2 and len(table)
+            and (table.shape[1] in (4, 7) or (table.shape[1] == 8 and _is_empty(trial.get("pairNum", ABSENT))))
+        )
+
     def _trial_columns(self, trials, rows, offsets):
         self._lick_states = self._doorstop_licks(rows)
         special = {TRIAL + "start"}
+        self._legacy_stimulus = any(self._legacy_stimulus_table(trial) for trial in rows)
+        if self._legacy_stimulus and any(_is_empty(trial.get("pairNum", ABSENT)) for trial in rows):
+            special.add(TRIAL + "pairNum")
+            self._unregistered_settings(TRIAL + "pairNum", TRIAL, rows, "pairNum")
+            self.coverage.omitted[TRIAL + "pairNum"] = "Some trials lack a recorded pair number. Present values are in settings."
         columns = self.table(rows, TRIAL, "trial_column", special=special | {f"{TRIAL}stimulusTable.{n}" for n in ("Hits", "NTotal", "PostProb")})
         start_field = self.registry[TRIAL + "start"]
         raw = np.array([float(trial["start"].item()) for _, _, trial in trials], dtype="float64")
@@ -783,9 +796,47 @@ class _Normalizer:
         self.coverage.written[field.path] = [field.name]
         return columns
 
+    def _linked_pair(self, trial, static, path, row, check_cycles):
+        pair = float(np.asarray(trial["pairNum"]).item())
+        numbers = [float(np.asarray(entry[0]).item()) for entry in static]
+        if numbers.count(pair) != 1:
+            self.fail(TRIAL + "pairNum", f"{pair} must identify one row in {path}", row)
+        pair_index = numbers.index(pair)
+        cycles = [trial.get(name, ABSENT) for name in ("StartCycle", "EndCycle")]
+        if check_cycles or any(value is not ABSENT for value in cycles):
+            linked = [np.asarray(value).item() for value in static[pair_index][3:5]]
+            if any(_is_empty(value) or np.asarray(value).size != 1 for value in cycles) or [
+                np.asarray(value).item() for value in cycles
+            ] != linked:
+                self.fail(path, f"pair {pair} Sa/Sb {linked} disagree with the trial's StartCycle/EndCycle", row)
+        return pair_index
+
+    def _store_legacy_stimulus_tables(self, trials):
+        path = TRIAL + "stimulusTable"
+        for row, (_, _, trial) in enumerate(trials):
+            table = trial.get("stimulusTable", ABSENT)
+            if not isinstance(table, np.ndarray) or table.ndim != 2 or table.shape[1] not in (4, 7, 8) or not len(table):
+                self.fail(path, "unsupported legacy stimulus table layout", row)
+            if not self._legacy_stimulus_table(trial):
+                probe = _is_probe_trial(trial)
+                selected = trial.get("probeTable", ABSENT) if probe else table
+                selected_path = TRIAL + "probeTable" if probe else path
+                if not isinstance(selected, np.ndarray) or selected.ndim != 2 or selected.shape[1] != 8 or not len(selected):
+                    self.fail(selected_path, "expected a nonempty eight-column pair table", row)
+                self._linked_pair(trial, selected[:, :5].tolist(), selected_path, row, probe)
+            self._add_setting(f"{self._row_key(TRIAL, row)}.stimulusTable", table,
+                              "Recorded stimulus table, retaining its original columns and rows.", path)
+        self.coverage.omitted["derived.trial.stimulus_pair"] = (
+            "A legacy four- or seven-column table or an absent pair number prevents a typed pair link. "
+            "Recorded stimulus tables are preserved in settings."
+        )
+
     def _stimulus_pairs(self, blocks, trials, trial_columns):
         """StimulusPairs rows, the running trial columns (added to trial_columns), and the stimulus_pair region column."""
         if not any("stimulusTable" in trial for _, _, trial in trials):
+            return [], None
+        if self._legacy_stimulus:
+            self._store_legacy_stimulus_tables(trials)
             return [], None
         static_names = ("PairNum", "Prob", "Side", "Sa", "Sb")
         running_names = ("Hits", "NTotal", "PostProb")
@@ -823,18 +874,7 @@ class _Normalizer:
                     self.fail(path, "its static columns changed within a block", row)
 
                 if probe == is_probe:
-                    pair = float(trial["pairNum"].item())
-                    numbers = [float(np.asarray(entry[0]).item()) for entry in static]
-                    if numbers.count(pair) != 1:
-                        self.fail(TRIAL + "pairNum", f"{pair} must identify one row in {path}", row)
-                    pair_index = numbers.index(pair)
-                    cycles = [trial.get(name, ABSENT) for name in ("StartCycle", "EndCycle")]
-                    if has_probes or any(value is not ABSENT for value in cycles):
-                        linked = [np.asarray(value).item() for value in static[pair_index][3:5]]
-                        if any(_is_empty(value) or np.asarray(value).size != 1 for value in cycles) or [
-                            np.asarray(value).item() for value in cycles
-                        ] != linked:
-                            self.fail(path, f"pair {pair} Sa/Sb {linked} disagree with the trial's StartCycle/EndCycle", row)
+                    pair_index = self._linked_pair(trial, static, path, row, has_probes)
                     region.append(first_row[key] + pair_index)
 
                 for offset, samples in enumerate(values.values(), start=5):
