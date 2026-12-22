@@ -24,8 +24,11 @@ from .suite2p import _mat_source, _relative, _roots, _sources, convert_suite2p, 
 from .suite2p_artifacts import artifact_inventory, verify_combined
 
 
-def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False):
-    """Write and verify, then report source inventory and measured alignment beside NWB."""
+def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=()):
+    """Write and verify, then report source inventory and measured alignment beside NWB.
+
+    `extras` add more to the file, such as photostim.PhotostimSession; see build_suite2p_nwbfile.
+    """
     roots = [Path(root), *map(Path, extra)]
     output, tiffs = Path(output), _expand(tiffs)
     source = resolve_suite2p_source(roots, tiffs)
@@ -40,7 +43,7 @@ def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=F
     path = staging / "suite2p.nwb"
     base = source_base(roots)
     combined = {_relative(folder, base) if len(roots) > 1 else ".": verify_combined(folder) for folder in roots}
-    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete)
+    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras)
     with h5py.File(path) as f:
         evidence = (
             {"checked": "TIFF file order and per-file frame counts", "pixel_identity_verified": False}
@@ -74,6 +77,7 @@ def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=F
         frame_counts={field.label: int(field.frame_indices.size) for field in prepared.acquisition.fields},
         output_bytes=path.stat().st_size,
         verification="Exact behavior, headers, timestamps, traces, masks, stat values, images, registration series and archived artifact bytes checked by independent HDF5 read path.",
+        **{key: value for extra_object in extras for key, value in extra_object.report().items()},
     )
     path.with_suffix(".report.json").write_text(json.dumps(report, indent=1))
     return path

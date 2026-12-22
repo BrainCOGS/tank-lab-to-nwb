@@ -532,10 +532,12 @@ def _imaging_plane_text(field, layout):
     return f"{place}, {at}. PLACEHOLDER: indicator, location and wavelengths await metadata."
 
 
-def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion=None):
+def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion=None, extras=()):
     """Build ophys interfaces plus a byte-exact source archive for fields without an NWB equivalent.
 
     `root` is one Suite2p output folder or several; each plane folder's field comes from `match_planes`.
+    Each of `extras` (such as photostim.PhotostimSession) adds its own objects last, with `add(nwb, prepared,
+    gating_means=...)`, and checks them in verify_suite2p with `verify(h5file, prepared)`.
     """
     from hdmf.backends.hdf5.h5_utils import H5DataIO
     from hdmf.common import ElementIdentifiers
@@ -594,7 +596,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             "TIFF file order and per-file counts were checked against ops; pixel-level frame identity was not tested."
         )
     nwb.notes = notes
-    _add_gating_trace(nwb, prepared)
+    gating_means = _add_gating_trace(nwb, prepared)
     _add_scanimage_tables(nwb, prepared, _companion_rows(companion))
     _add_in_progress(nwb, prepared)
     module = nwb.processing["ophys"]
@@ -821,10 +823,12 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             ],
         )
     )
+    for extra in extras:
+        extra.add(nwb, prepared, gating_means=gating_means)
     return nwb
 
 
-def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False):
+def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=()):
     """Write, then independently verify; no upload or automatic organization. `root` is one Suite2p folder or several."""
     from pynwb import NWBHDF5IO
     from .convert import prepare_session
@@ -839,12 +843,12 @@ def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=
         mapping = prove_frame_mapping(prepared.acquisition, root)
     companion = read_companion(raw_nwb, prepared) if raw_nwb is not None else None
     with NWBHDF5IO(str(output), "w") as io:
-        io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion))
-    verify_suite2p(prepared, output, root, tiffs, companion=companion, mapping=mapping)
+        io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion, extras=extras))
+    verify_suite2p(prepared, output, root, tiffs, companion=companion, mapping=mapping, extras=extras)
     return prepared
 
 
-def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
+def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, extras=()):
     """Compare HDF5 against fresh NumPy files and independently parsed TIFF headers, exactly."""
     import h5py
     from ..virmen.verify import verify_round_trip, _check_series
@@ -987,6 +991,8 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None):
                 raise RoundTripError(f"{path.name}: archive length differs")
             for start in range(0, len(source), 8_000_000):
                 equal(dataset[start : start + 8_000_000], source[start : start + 8_000_000], _relative(path, base))
+        for extra in extras:
+            extra.verify(f, prepared)
     return {
         "fields_checked": len(planes),
         "frames_checked": len(numbers),

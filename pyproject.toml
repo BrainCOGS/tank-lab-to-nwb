@@ -84,5 +84,5 @@ constraint-dependencies = ["zarr<3"]
 # Drop this source once it's on PyPI. To work on both at once, `uv pip install -e` a local checkout.
 ndx-tank-metadata = { git = "https://github.com/BrainCOGS/ndx-tank-metadata", tag = "v0.5.0" }
 # U19 resolves this to its workspace copy. This pin is used for standalone installs.
-u19-alignment = { git = "https://github.com/BrainCOGS/U19-pipeline-python", subdirectory = "packages/u19-alignment", rev = "06e0e6eeaf5aac565d95fd2c950943cab8b69aa3" }
+u19-alignment = { git = "https://github.com/BrainCOGS/U19-pipeline-python", subdirectory = "packages/u19-alignment", rev = "d4887b62f48706cfecc8fffe00a19022b470b84f" }
 
