@@ -146,6 +146,22 @@ def test_one_roi_with_mroi_enabled_is_fine(tmp_path):
     assert read_acquisition(write_acquisition(tmp_path, 2, software_text=text)).layout.n_planes == 2
 
 
+def test_a_single_slice_movie_counted_in_frames_per_slice(tmp_path):
+    """Without a stack, framesPerSlice is the length of the movie: ScanImage logs one page per time point."""
+    one = {"SI.hStackManager.actualNumSlices": "1", "SI.hStackManager.numFramesPerVolumeWithFlyback": "1", "SI.hStackManager.zs": "-35", "SI.hStackManager.numVolumes": "1"}
+    paths = write_acquisition(tmp_path, 7, software_text=software(**one, **{"SI.hStackManager.framesPerSlice": "1e+06"}))
+    acquisition = read_acquisition(paths)
+    assert acquisition.layout.n_planes == 1
+    assert acquisition.layout.n_volumes == 1e6
+    assert acquisition.frames["timestamp"].size == 7
+
+
+def test_more_frames_than_a_single_slice_movie_requested_are_an_error(tmp_path):
+    one = {"SI.hStackManager.actualNumSlices": "1", "SI.hStackManager.numFramesPerVolumeWithFlyback": "1", "SI.hStackManager.zs": "-35", "SI.hStackManager.numVolumes": "1"}
+    with pytest.raises(ScanImageError, match="header requested 5"):
+        read_acquisition(write_acquisition(tmp_path, 7, software_text=software(**one, **{"SI.hStackManager.framesPerSlice": "5"})))
+
+
 def test_layout_values(tmp_path):
     layout = read_acquisition(write_acquisition(tmp_path, 2)).layout
     assert layout.n_planes == 2
