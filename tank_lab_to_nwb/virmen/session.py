@@ -27,6 +27,11 @@ UNREGISTERED = "Not in the field registry; placed automatically by level and sha
 _UNSET_AS_ONE = {ANIMAL + "softwareParams", ANIMAL + "stimulationProtocol"}
 _CELL_STRUCTURES = {ANIMAL + "mainDrawMethod", ANIMAL + "warmupDrawMethod", TRIAL + "stimulusTable"}
 _RAW_CHOICES = {1: "L", 2: "R"}
+LICK_STATE = (
+    "The lick sensor, read once per ViRMEn iteration: 1 = lick, 0 = no lick. Each reading is at its own iteration's logged time. The log "
+    "saves a trial's readings after its end with the next trial, and only those the next trial didn't overwrite, so some iterations "
+    "between trials have no reading."
+)
 _PWM_HISTORIES = {TRIAL + "classHistory", TRIAL + "hitHistory"}
 
 
@@ -318,14 +323,14 @@ class _Normalizer:
         if field.transform == "per_lick":
             return self._per_lick_column(field, cells)
         if field.transform == "licks":
-            states = self._lick_states if field.path == TRIAL + "licks" else {}
-            split = [self._split_licks(field, ABSENT if row in states else cell, row) for row, cell in enumerate(cells)]
+            if field.path == TRIAL + "licks" and self._lick_states:
+                return []  # a state per iteration, written as the LickState series
+            split = [self._split_licks(field, cell, row) for row, cell in enumerate(cells)]
             preallocated = any(part is None for part in split)
             split = [(np.zeros(0), np.zeros(0)) if part is None else part for part in split]
             if not any(len(part[0]) for part in split):
                 reason = field.notes if preallocated else "All-NaN in every trial of this session, which means no licks."
-                if not states:
-                    self.coverage.omitted[field.path] = reason
+                self.coverage.omitted[field.path] = reason
                 return []
             return self._pair_columns(field, split)
         name = field.name
@@ -695,32 +700,45 @@ class _Normalizer:
             needs_review=SESSION_END in clock.anchors or (end_miss is not None and abs(end_miss) > END_MISS_FOR_REVIEW),
         )
 
-    def _iteration_lick_states(self, rows):
-        states = {}
-        for row, trial in enumerate(rows):
-            value = trial.get("licks", ABSENT)
-            if (not isinstance(value, np.ndarray) or value.ndim != 2 or not value.size
-                    or value.dtype.kind not in "fiub" or np.isnan(value).all()):
-                continue
-            frames, ticks = len(trial["position"]), np.asarray(trial["time"]).size
-            iterations = np.asarray(trial.get("iterations"))
-            count = len(value)
-            if count != ticks and (count != frames or iterations.size != 1 or iterations.item() != count):
-                continue
-            if count == 2:
-                events, readings = value
-                event_layout = (
-                    np.all(np.isfinite(value)) and np.all(events == np.floor(events))
-                    and np.all((1 <= events) & (events <= ticks)) and np.all(events[1:] >= events[:-1])
-                    and np.all(readings == np.floor(readings)) and np.all(readings >= 0)
-                )
-                if event_layout:
-                    self.fail(TRIAL + "licks", "fits both the event and per-iteration layouts", row)
-            states[row] = value
-        return states
+    def _doorstop_licks(self, rows):
+        """Per trial, the (iterations, lick states) of its own frames, or {} if no trial has the doorstop layout.
+
+        doorstop_track.m on 185F-Rig1 reads the lick sensor once per iteration into a buffer it clears when a trial ends, before
+        the time between trials runs. So a trial's saved array holds, in this order: the previous trial's last iteration, this
+        trial's iterations 1 to one less than its position rows, and whatever of the previous trial's time after its end this trial
+        didn't overwrite. With two columns, the first is the iteration number and has to say exactly that. Until April 2023 there
+        was one column, indexed by iteration: this trial's iterations, then the rest of the previous trial's up to its last.
+        """
+        path = TRIAL + "licks"
+        cells = [trial.get("licks", ABSENT) for trial in rows]
+        filled = [isinstance(c, np.ndarray) and c.ndim == 2 and c.size > 0 and c.dtype.kind in "fiub" and not np.isnan(c).all() for c in cells]
+        if not any(ok and cell.shape[0] != 2 for ok, cell in zip(filled, cells)):
+            return {}
+        found = {}
+        previous = own_before = 0  # the previous trial's logged iterations, and how many its own array held
+        for row, (trial, cell, ok) in enumerate(zip(rows, cells, filled)):
+            ticks, own = np.asarray(trial["time"]).size, max(len(trial["position"]) - 1, 0)
+            if ok:
+                state = cell[:, -1]
+                if cell.shape[1] not in (1, 2) or not np.isin(state, (0, 1)).all():
+                    self.fail(path, f"a {cell.shape} array holds real values, but not one lick state (0 or 1) per iteration", row)
+                numbered = cell.shape[1] == 2
+                lead = int(numbered and row > 0)
+                rest = len(cell) - lead - own  # rows left of the previous trial
+                last = previous - lead
+                leftover = np.arange(last - rest + 1, last + 1)
+                expected = np.concatenate([[previous] * lead, np.arange(1, own + 1), leftover])
+                if rest < 0 or (rest and leftover[0] <= own_before) or (numbered and not np.array_equal(cell[:, 0], expected)):
+                    self.fail(path, f"its {len(cell)} lick states don't match this trial's {own + 1} position rows and the previous trial's {previous} iterations", row)
+                found.setdefault(row, []).append((np.arange(1, own + 1), state[lead : lead + own]))
+                if lead or rest:
+                    order = [*range(lead + own, len(cell)), *range(lead)]
+                    found.setdefault(row - 1, []).append((np.concatenate([leftover, [previous] * lead]).astype(int), state[order]))
+            previous, own_before = ticks, own if ok else 0
+        return {row: tuple(np.concatenate(part) for part in zip(*parts)) for row, parts in found.items()}
 
     def _trial_columns(self, trials, rows, offsets):
-        self._lick_states = self._iteration_lick_states(rows)
+        self._lick_states = self._doorstop_licks(rows)
         special = {TRIAL + "start"}
         columns = self.table(rows, TRIAL, "trial_column", special=special | {f"{TRIAL}stimulusTable.{n}" for n in ("Hits", "NTotal", "PostProb")})
         start_field = self.registry[TRIAL + "start"]
@@ -946,16 +964,11 @@ class _Normalizer:
             data = stacked(field, None, by_frames)
             series.append(Series(name, data, frames, "n.a.", UNREGISTERED, "frames"))
             self.coverage.written[path] = [name]
-        by_layout = {}
-        for row, value in self._lick_states.items():
-            values, stamps = by_layout.setdefault((value.shape[1], value.dtype.name), ([], []))
-            values.append(value)
-            stamps.append(all_stamps[row][:len(value)])
-        for (width, dtype), (values, stamps) in by_layout.items():
-            name = "LickState" if len(by_layout) == 1 else f"LickState_{width}ch_{dtype}"
-            series.append(Series(name, np.concatenate(values), np.concatenate(stamps), "n.a.",
-                                 "Recorded per-iteration lick samples in their original channel order.", name))
-            self.coverage.written.setdefault(TRIAL + "licks", []).append(name)
+        if self._lick_states:
+            licks = [(all_stamps[row][iterations - 1], state) for row, (iterations, state) in sorted(self._lick_states.items())]
+            stamps, states = (np.concatenate(part) for part in zip(*licks))
+            series.append(Series("LickState", states.astype("int8"), stamps, "n.a.", LICK_STATE, "LickState"))
+            self.coverage.written[TRIAL + "licks"] = ["LickState"]
         return series
 
     def _frame_value(self, field, value, expected, row):

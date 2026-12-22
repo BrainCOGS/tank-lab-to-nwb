@@ -916,17 +916,48 @@ def test_required_empty_world_name_is_refused():
         _normalize(log)
 
 
-def test_iteration_lick_states_use_the_logged_frame_clock():
-    states = np.array([[0, 1], [1, 1], [1, 0]], dtype="float32")
-    trials = [make_trial(licks=states), make_trial(start=9.0, licks=np.array([[1], [2]], dtype="float32"))]
+def _doorstop_trials(columns=2, lengths=((4, 7), (3, 6), (6, 8))):
+    """Trials as doorstop_track.m saves them, from one lick state per iteration. lengths: (position rows, logged iterations)."""
+    trials, truth, before = [], [], None
+    for number, (frames, ticks) in enumerate(lengths):
+        state = (np.arange(1, ticks + 1) * (number + 3) % 5 % 2).astype("float32")
+        own = np.column_stack([np.arange(1, frames), state[: frames - 1]])
+        rows = [own]
+        if before is not None:
+            old, old_frames = before
+            left = np.arange(max(frames, old_frames), len(old) + (columns == 1))
+            if columns == 2:
+                rows.insert(0, [[len(old), old[-1]]])
+            rows.append(np.column_stack([left, old[left - 1]]))
+            truth[-1] += [(number - 1, i, old[i - 1]) for i in ([*left, len(old)] if columns == 2 else left)]
+        truth.append([(number, i, state[i - 1]) for i in range(1, frames)])
+        licks = np.concatenate(rows)[:, -columns:].astype("float32")
+        trials.append(make_trial(start=10.0 * number, n_frames=frames, n_iti=ticks - frames, licks=licks))
+        before = state, frames
+    return trials, [row for part in truth for row in part]
+
+
+@pytest.mark.parametrize("columns", [1, 2])
+def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
+    trials, truth = _doorstop_trials(columns)
     session = _normalize(make_log([make_block(trials)]))
     series = _series(session, "LickState")
-    np.testing.assert_array_equal(series.data, states)
-    np.testing.assert_array_equal(series.timestamps, _series(session, "position").timestamps[:3])
-    assert _column(session.trials, "licks_iteration").index.tolist() == [0, 1]
+    block = _series(session, "position").timestamps[0]  # the first trial starts at 0 on the block's clock
+    starts = [block + np.asarray(t["start"]).item() for t in trials]
+    np.testing.assert_allclose(series.timestamps, [starts[t] + trials[t]["time"].ravel()[i - 1] for t, i, _ in truth])
+    assert series.data.tolist() == [state for *_, state in truth]
+    assert (np.diff(series.timestamps) > 0).all()
 
 
-def test_licks_which_fit_both_layouts_are_refused():
-    licks = np.array([[1, 2], [1, 2]], dtype="float32")
-    with pytest.raises(ConversionError, match="licks: row 0: .*both"):
-        _normalize(make_log([make_block(make_trial(n_frames=2, licks=licks))]))
+@pytest.mark.parametrize("change", ["number", "extra", "value"])
+def test_doorstop_licks_that_break_the_layout_are_refused(change):
+    trials, _ = _doorstop_trials()
+    licks = trials[1]["licks"]
+    if change == "number":
+        licks[2, 0] += 1
+    elif change == "value":
+        licks[2, 1] = 4
+    else:
+        trials[1]["licks"] = np.concatenate([licks, licks[-1:]])
+    with pytest.raises(ConversionError, match="licks: row 1"):
+        _normalize(make_log([make_block(trials)]))
