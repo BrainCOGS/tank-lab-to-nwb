@@ -168,11 +168,11 @@ def _check_laser_ttls(path, rises, rate):
 
         with h5py.File(path, "r") as f:
             values = np.ravel(f["blLaserTTL"][()]).astype("float64")
-    raw = rises / rate
-    if values.size != raw.size:
-        raise CompanionError(f"{path}: laserTTLs has {values.size} baseline times, but the gate has {raw.size} pulses outside trials")
-    worst = float(np.max(np.abs(values - raw)) * rate)
-    if worst > 1.0:
+    if values.size != rises.size:
+        raise CompanionError(f"{path}: laserTTLs has {values.size} baseline times, but the gate has {rises.size} pulses outside trials")
+    # In samples, not seconds: (a + 1) / rate - a / rate, times rate, can come out a hair over 1.
+    worst = float(np.max(np.abs(values * rate - rises)))
+    if worst > 1.0 + 1e-6:
         raise CompanionError(f"{path}: laserTTLs' times differ from the baseline pulses' rises by up to {worst:.1f} samples")
     return ("laserTTLs.match", f"{values.size} of {values.size} baseline rises within 1 sample (max {worst:.2f} samples)", f"{path}: blLaserTTL is each baseline pulse's rise sample / rate on the sync stream's own clock (not this file's clock, not a probe's).")
 
