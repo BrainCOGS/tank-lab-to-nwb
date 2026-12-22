@@ -421,11 +421,14 @@ def build_imaging_nwbfile(prepared, metadata=None, imaging=None, max_frames_per_
     return nwbfile
 
 
-def convert_session(log, tiff_paths, nwbfile_path, file=None, metadata=None, imaging=None, max_frames_per_plane=None, verify=True, allow_incomplete=False):
-    """Convert one session, check it against the sources unless told not to, and write its report beside it. Returns what was prepared."""
+def convert_session(log, tiff_paths, nwbfile_path, file=None, metadata=None, imaging=None, max_frames_per_plane=None, verify=True, allow_incomplete=False, packet_range=None):
+    """Convert one session, check it against the sources unless told not to, and write its report beside it. Returns what was prepared.
+
+    `packet_range` aligns on some of the I2C packets only; see imaging.alignment.align.
+    """
     if max_frames_per_plane is not None and max_frames_per_plane < 1:
         raise ValueError(f"max_frames_per_plane must be at least 1, got {max_frames_per_plane}")
-    prepared = prepare_session(log, tiff_paths, file=file, allow_incomplete=allow_incomplete)
+    prepared = prepare_session(log, tiff_paths, file=file, allow_incomplete=allow_incomplete, packet_range=packet_range)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(build_imaging_nwbfile(prepared, metadata, imaging, max_frames_per_plane))
     if verify:

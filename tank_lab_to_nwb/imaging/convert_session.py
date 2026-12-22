@@ -1,6 +1,6 @@
 """Convert one imaging session: a ViRMEn log and the TIFFs of one ScanImage acquisition. Nothing is uploaded.
 
-Usage: python -m tank_lab_to_nwb.imaging.convert_session <log.mat> <output folder> <tiff or folder> [...] [--stub FRAMES] [--allow-incomplete]
+Usage: python -m tank_lab_to_nwb.imaging.convert_session <log.mat> <output folder> <tiff or folder> [...] [--stub FRAMES] [--allow-incomplete] [--packets FIRST:STOP]
 
 A folder means its originalStacks when it has them, then TIFFs in the folder itself, then per-ROI split folders. With
 --allow-incomplete, TIFFs that can't be shown to be the whole acquisition are converted anyway, and the file says so.
@@ -31,7 +31,7 @@ def add_packet_range(parser):
     parser.add_argument("--packets", type=packet_range, metavar="FIRST:STOP", help="Align on these I2C packets only (0-based), and record that. For an acquisition that also holds packets the log can't account for.")
 
 
-def convert(log, output, tiffs, stub=None, allow_incomplete=False):
+def convert(log, output, tiffs, stub=None, allow_incomplete=False, packet_range=None):
     """Convert, verify and report, and return the path of the file. Refuses to start without room for raw frames at their full size."""
     log, output, tiffs = Path(log), Path(output), _expand(tiffs)
     output.mkdir(parents=True, exist_ok=True)
@@ -40,7 +40,7 @@ def convert(log, output, tiffs, stub=None, allow_incomplete=False):
     if stub is None and free < source_bytes:
         raise OSError(f"{output}: {free / 1e9:.1f} GB free, and these TIFFs hold {source_bytes / 1e9:.1f} GB")
     path = output / f"{log.stem}{'_stub' if stub else ''}.nwb"
-    convert_session(log, tiffs, path, max_frames_per_plane=stub, allow_incomplete=allow_incomplete)
+    convert_session(log, tiffs, path, max_frames_per_plane=stub, allow_incomplete=allow_incomplete, packet_range=packet_range)
     return path
 
 
@@ -55,9 +55,10 @@ def main():
         action="store_true",
         help="Convert TIFFs that can't be shown to be the whole acquisition, and record that in the file.",
     )
+    add_packet_range(parser)
     arguments = parser.parse_args()
     try:
-        path = convert(arguments.log, arguments.output, arguments.tiffs, stub=arguments.stub, allow_incomplete=arguments.allow_incomplete)
+        path = convert(arguments.log, arguments.output, arguments.tiffs, stub=arguments.stub, allow_incomplete=arguments.allow_incomplete, packet_range=arguments.packets)
     except NoBehaviorPacketsError as error:
         parser.exit(2, f"{error}\n")
     print(path)

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from pynwb import validate
 
+from tank_lab_to_nwb.imaging import convert_session as raw_cli
 from tank_lab_to_nwb.imaging import convert_suite2p as cli
 from tank_lab_to_nwb.imaging.alignment import AlignmentError
 from tank_lab_to_nwb.imaging.convert import prepare_session
@@ -98,3 +99,24 @@ def test_suite2p_conversion_takes_a_range(tmp_path, log, tiffs, run):  # noqa: F
         keys = file["processing/ophys/scanimage_alignment/key"].asstr()[()]
     assert used.size == total and not used[-5:].any()
     assert "fit.packet_range" in keys
+
+
+def test_the_raw_command_takes_a_range_and_agrees_with_the_timing_only_file(tmp_path, log, monkeypatch):  # noqa: F811
+    paths, (first, stop) = _with_strangers(tmp_path / "strange", log)
+    monkeypatch.setattr("tank_lab_to_nwb.imaging.convert.load_log", lambda path: log)
+    monkeypatch.setattr("sys.argv", ["convert_session", "session.mat", str(tmp_path / "out"), *map(str, paths), "--packets", f"{first}:{stop}"])
+    raw_cli.main()
+    timing = tmp_path / "timing.nwb"
+    convert_timing(log, paths, timing, file="session.mat", packet_range=(first, stop))
+    with h5py.File(tmp_path / "out/session.nwb") as raw, h5py.File(timing) as other:
+        for table in ("scanimage_frames", "scanimage_i2c_packets", "scanimage_files"):
+            ours, theirs = (file[f"processing/ophys/{table}"] for file in (raw, other))
+            assert set(ours) == set(theirs)
+            for column in ours:
+                np.testing.assert_array_equal(ours[column][()], theirs[column][()], err_msg=f"{table}/{column}")
+        rows = []
+        for file in (raw, other):
+            table = file["processing/ophys/scanimage_alignment"]
+            rows.append({key: value for key, value in zip(table["key"].asstr()[()], table["value"].asstr()[()]) if key.startswith(("fit.", "derived."))})
+    assert rows[0] == rows[1]
+    assert rows[0]["fit.packet_range"].startswith(f"{first}:{stop} of")
