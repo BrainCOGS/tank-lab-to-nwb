@@ -38,7 +38,7 @@ from u19_alignment.ephys.clock import (
 )
 
 from ..virmen.interface import aligned_session
-from ..virmen.loader import load_log, records
+from ..virmen.loader import load_log, ran_trials, records
 from ..virmen.session import normalize_log
 from . import spikeglx as sg
 
@@ -58,7 +58,8 @@ def saved_trials(log):
     """Each saved trial's (start, per-iteration times) on the elapsed clock, in session order, as the pipeline fetches them."""
     out = []
     for block in records(log["block"]):
-        for trial in records(block["trial"]):
+        # Not the never-run slots after a block's last trial, which the NWB trials table leaves out too.
+        for trial in ran_trials(block):
             out.append((float(np.asarray(trial["start"]).item()), np.asarray(trial["time"], dtype="float64").ravel()))
     return out
 

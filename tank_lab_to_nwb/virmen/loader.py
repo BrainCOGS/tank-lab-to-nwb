@@ -93,6 +93,55 @@ def records(value):
     raise LogLoadError(f"expected a struct, got {type(value).__name__}")
 
 
+# The per-trial arrays a ViRMEn trial slot that never ran leaves empty; with start NaN and iterations 0 they mark it.
+_EMPTY_WHEN_NEVER_RUN = ("time", "position", "choice")
+
+
+def never_ran(trial):
+    """Whether a trial struct is a slot ViRMEn preallocated and never ran: start NaN, iterations 0 (or none), and
+    time, position and choice empty. A slot with any of them logged is not one."""
+    start = np.asarray(trial.get("start", np.nan))
+    if start.dtype.kind not in "fiu" or start.size != 1 or not np.isnan(start.astype("float64")).all():
+        return False
+    iterations = np.asarray(trial.get("iterations", 0))
+    if iterations.dtype.kind not in "fiub" or np.any(iterations != 0):
+        return False
+    return all(isinstance(trial.get(name), np.ndarray) and trial[name].size == 0 for name in _EMPTY_WHEN_NEVER_RUN)
+
+
+def ran_trials(block):
+    """A block's trials without the never-run slots after its last trial that ran.
+
+    ViRMEn preallocates a block's trial structs; a session that ends partway through a block leaves the rest as
+    never-run slots (d1_265_dual_20260209's last block: 12 trials and 488 slots). U19's MATLAB ingestion keeps a
+    block's first length([block.trial.choice]) trials (TowersBlock.fixLogs); here only slots that never_ran, after the
+    last trial that ran, are dropped. A slot before a real trial, or one with anything logged, is kept and checked.
+    """
+    trials = records(block["trial"])
+    n = len(trials)
+    while n and never_ran(trials[n - 1]):
+        n -= 1
+    return trials[:n]
+
+
+def drop_never_run_trials(log):
+    """(log without the blocks' trailing never-run slots, {block number: (first, last) slot dropped, 1-based}).
+
+    The log is not changed; blocks that lose slots are shallow copies."""
+    blocks = records(log["block"])
+    kept, dropped = [], {}
+    for number, block in enumerate(blocks, start=1):
+        trials = records(block["trial"])
+        ran = ran_trials(block)
+        if len(ran) < len(trials):
+            dropped[number] = (len(ran) + 1, len(trials))
+            block = {**block, "trial": ran}
+        kept.append(block)
+    if not dropped:
+        return log, dropped
+    return {**log, "block": kept if isinstance(log["block"], list) else kept[0]}, dropped
+
+
 def load_log(path):
     """Load a log file and return its decoded `log` struct. A failed decode raises instead of dropping data."""
     path = Path(path)
