@@ -14,7 +14,7 @@ import numpy as np
 from .pulse_gaps import PulseMatch
 
 COUNTS = 64  # the counter's six bits
-SAME_WRITE = 0.0003  # s: lines changing closer than this are one write; the closest two writes seen are 2 ms apart
+SAME_WRITE = 0.0003  # s: lines changing closer than this are one write; the closest two writes seen are 0.6 ms apart
 AT_TRIAL_PULSE = 0.001  # s: iteration 1 raises the trial line in the same write
 BEFORE_TRIAL = 0.003  # s: a trial's writes start at most this long before its pulse
 

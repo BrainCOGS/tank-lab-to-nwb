@@ -42,7 +42,9 @@ def _raw_counter(stream, lines, samples):
     """The counter's value just after `samples`, and whether a line it or the trial pulse uses changed at each, from the file's bytes."""
     trial, bit = (int(lines[name].rsplit(" ", 1)[1]) for name in ("trial", "iteration"))
     word = np.asarray(sg.read_channel(stream, sg.digital_channel(stream, 0))).view(np.uint16)
-    settled = (word[np.minimum(samples + int(0.0006 * stream.rate), word.size - 1)] >> bit) & (COUNTS - 1)
+    # Writes that were held up come out in bursts, so the next one can follow sooner than the lines are given to settle.
+    until = np.append(samples[1:], word.size) - 1
+    settled = (word[np.minimum(samples + int(0.0006 * stream.rate), until)] >> bit) & (COUNTS - 1)
     changed = (word[samples] ^ word[samples - 1]) & ((COUNTS - 1) << bit | 1 << trial) != 0
     return settled, changed
 

@@ -141,3 +141,17 @@ def test_the_check_catches_a_hidden_swap(session, monkeypatch, column, message):
         data[first] = data[first] + 3 if column == "edge_sample" else 0
         with pytest.raises(RoundTripError, match=message):
             verify._check_order(f, sync)
+
+
+def test_writes_that_come_out_in_a_burst_are_read_before_the_next_one(session, monkeypatch):  # noqa: F811
+    """Held-up writes can follow each other within 0.6 ms (seen on a rig): each still reads its own value."""
+    before = swap(session, 2, (40, 43))
+    path = next(session["raw"].glob("*.nidq.bin"))
+    data = np.memmap(path, dtype="<i2", mode="r+").reshape(-1, sg.open_stream(path).n_channels)
+    edge, following = before.edges[1][60], before.edges[1][61]
+    data[edge : following - 3, 0] = data[edge - 1, 0]  # iteration 61's write waits until 3 samples before the next
+    data.flush()
+    with h5py.File(converted(session, monkeypatch, restore_counter_order=True), "r") as f:
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        at = before.edges[0].size + 60
+        assert table["edge_sample"][at] == following - 3 and not table["uncertain"][at]
