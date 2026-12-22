@@ -1,12 +1,13 @@
 # Provisional corrections
 
-The converter refuses data it can't write unchanged. Three corrections let a session through when someone decides the
+The converter refuses data it can't write unchanged. Four corrections let a session through when someone decides the
 change is acceptable. Each is off by default and has to be asked for.
 
 | Correction | Python | Command line | What it does |
 |---|---|---|---|
 | Probe cut | `probe_cuts={"imec0": (sample, reason)}` in `ephys.convert_session` | `--cut-probe imec0 SAMPLE REASON` (with an empty `--raw-bands` and `--no-sync-edges`) | Uses a probe damaged near its end only before `sample`, the first sample left out |
 | Rounding to float32 | `round_float32=LIMIT` in `ephys.convert_session`, or `virmen.session.normalize_log` | `--round-float32 LIMIT` | Rounds float64 log values whose field is declared float32. A change over `LIMIT` (in the field's own unit) is still refused |
+| Unlogged pulses | `drop_unlogged_pulses=True` in `ephys.convert_session` | `--drop-unlogged-pulses` | For a log that stops before the recording does: leaves out the last trial's iteration pulses after its last logged iteration. Still refused unless every earlier trial has one pulse per iteration and the last trial's first pulses follow its logged times |
 | Mask trimming | `trim_masks=True` in `imaging.convert_suite2p` | `--trim-masks` | Drops the mask pixels of a `suite2pout.mat` that lie outside the image. The ROIs, traces and whole-ROI statistics stay as exported |
 
 With a probe cut:

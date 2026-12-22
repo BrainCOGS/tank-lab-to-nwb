@@ -75,7 +75,7 @@ def _kind(raw_bands):
 
 
 def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata=None, name=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None):
+            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None, drop_unlogged_pulses=False):
     """Convert, verify and report, and return the path of the file. See docs/ephys-timing.md for the two clock choices.
 
     `raw_bands` ("ap", "lf") are written from `raw_from` (default `raw_folder`) with the sync edges; see docs/ephys-raw.md.
@@ -89,24 +89,24 @@ def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{name or Path(log).stem}_{_kind(raw_bands)}.nwb"
     return convert_to_file(log, raw_folder, path, sorter_folders, session_date=session_date, metadata=metadata, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed,
-                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders, behavior_lines=behavior_lines, companions=companions, probe_cuts=probe_cuts, round_float32=round_float32)
+                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders, behavior_lines=behavior_lines, companions=companions, probe_cuts=probe_cuts, round_float32=round_float32, drop_unlogged_pulses=drop_unlogged_pulses)
 
 
 def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, metadata=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None):
+                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None, companions=None, probe_cuts=None, round_float32=None, drop_unlogged_pulses=False):
     """What `convert` does, writing exactly `path` (its folder must exist), with the report beside it as `<stem>.report.json`.
 
     `sync_timestamps`, per-iteration times computed elsewhere (such as the DB's), are checked against the iteration
     times recomputed from the raw sync file: SyncTimestampsError if they disagree, before anything is written; the
     report's "sync_timestamps" entry if they agree. They never set a time in the file.
 
-    `probe_cuts` and `round_float32` are build_session_sync's provisional corrections, off by default and noted in the file.
+    `probe_cuts`, `round_float32` and `drop_unlogged_pulses` are build_session_sync's provisional corrections, off by default and noted in the file.
     """
     path = Path(path)
     if probe_cuts and (tuple(raw_bands or ()) or sync_edges):
         raise ValueError("a cut probe's file can't hold raw bands or the sync-edge table, which would include the damaged end: pass raw_bands=() and sync_edges=False")
     sorter_folders = {probe: resolve_sorter_folder(folder) for probe, folder in sorter_folders.items()}
-    sync = build_session_sync(raw_folder, Path(log), probes=sorted(sorter_folders), session_date=session_date, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed, behavior_lines=behavior_lines, probe_cuts=probe_cuts, round_float32=round_float32)
+    sync = build_session_sync(raw_folder, Path(log), probes=sorted(sorter_folders), session_date=session_date, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed, behavior_lines=behavior_lines, probe_cuts=probe_cuts, round_float32=round_float32, drop_unlogged_pulses=drop_unlogged_pulses)
     agreement = None if sync_timestamps is None else check_sync_timestamps(sync, sync_timestamps)
     raw_bands = tuple(raw_bands or ())
     raw = dict(bands=raw_bands, raw_folder=raw_from, sync_edges=sync_edges, max_seconds=raw_max_seconds) if raw_bands or sync_edges else None
@@ -240,6 +240,7 @@ def session_parser():
     parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of obAiRangeMax (OneBox) or niAiRangeMax (NIDQ).")
     parser.add_argument("--cut-probe", nargs=3, action="append", default=[], metavar=("PROBE", "SAMPLE", "REASON"), help="PROVISIONAL: use a probe damaged near its end only before this sample of its AP file. Needs --raw-bands (empty) and --no-sync-edges.")
     parser.add_argument("--round-float32", type=float, metavar="LIMIT", help="PROVISIONAL: round float64 log values to their declared float32, refusing any change over LIMIT (in the field's own unit).")
+    parser.add_argument("--drop-unlogged-pulses", action="store_true", help="PROVISIONAL: for a log that stops before the recording does, leave out the last trial's pulses after its last logged iteration. Refused unless every other pulse matches the log.")
     return parser
 
 
@@ -271,7 +272,7 @@ def main():
         return main_units_only(sys.argv[1:])
     arguments = session_parser().parse_args()
     print(convert(arguments.log, arguments.raw_folder, arguments.output, dict(arguments.sorted), session_date=arguments.date, name=arguments.name, probe_clock=arguments.probe_clock, iteration_time=arguments.iteration_time, allow_virmen_borrowed=arguments.allow_virmen_borrowed,
-                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell), behavior_lines=behavior_lines_of(arguments), companions=companions_of_arguments(arguments), probe_cuts=probe_cuts_of(arguments), round_float32=arguments.round_float32))
+                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell), behavior_lines=behavior_lines_of(arguments), companions=companions_of_arguments(arguments), probe_cuts=probe_cuts_of(arguments), round_float32=arguments.round_float32, drop_unlogged_pulses=arguments.drop_unlogged_pulses))
 
 
 if __name__ == "__main__":
