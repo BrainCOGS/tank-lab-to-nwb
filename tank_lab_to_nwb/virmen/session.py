@@ -114,6 +114,14 @@ def _is_empty(value):
     return value is ABSENT or value is None or (isinstance(value, str) and value == "") or (isinstance(value, np.ndarray) and value.size == 0)
 
 
+def _surveyed_empty(field):
+    return field.notes.lower().startswith(("empty in every surveyed ", "empty in all ", "an empty struct in all "))
+
+
+def _has_content(value):
+    return not _is_empty(value) and (not isinstance(value, (dict, list)) or bool(value))
+
+
 def _ragged_index(lengths):
     return np.cumsum(np.asarray(lengths, dtype="uint32"), dtype="uint32") if len(lengths) else np.zeros(0, dtype="uint32")
 
@@ -372,7 +380,10 @@ class _Normalizer:
         if field is None:
             self._place_unregistered(path, rows, name, columns, prefix)
         elif field.destination == "drop":
-            self.coverage.dropped[path] = field.notes
+            if _surveyed_empty(field) and any(_has_content(_resolve(row, name)) for row in rows):
+                self._place_unregistered(path, rows, name, columns, prefix, recovered=True)
+            else:
+                self.coverage.dropped[path] = field.notes
         elif field.destination == "structural":
             self.coverage.structural.append(path)
             if path == TRIAL.rstrip("."):  # the trial table accounts for its own fields
@@ -383,8 +394,11 @@ class _Normalizer:
                 if isinstance(value, dict):
                     members += [member for member in value if member not in members]
             for member in members:
-                if self.registry.get(f"{path}.{member}") is None:
+                child = self.registry.get(f"{path}.{member}")
+                if child is None:
                     self._unregistered_settings(f"{path}.{member}", prefix, rows, f"{name}.{member}")
+                elif child.destination == "drop" and _surveyed_empty(child):
+                    self._account_for(child.path, rows, f"{name}.{member}", columns, prefix)
 
     # ---- fields the registry doesn't know ----
 
@@ -401,8 +415,20 @@ class _Normalizer:
             return f"log.block({block_index + 1}).trial({trial_index + 1})"
         return f"log.block({row_index + 1})"
 
-    def _place_unregistered(self, path, rows, name, columns, prefix):
-        values = [row[name] for row in rows if name in row]
+    def _place_unregistered(self, path, rows, name, columns, prefix, recovered=False):
+        cells = [_resolve(row, name) for row in rows]
+        values = [value for value in cells if value is not ABSENT]
+        if recovered and prefix == TRIAL:
+            populated = [value for value in values if _has_content(value)]
+            if all(isinstance(value, np.ndarray) and value.ndim and value.dtype.kind in "fiub" for value in populated):
+                column = self._recovered_numeric(path, name, cells, populated)
+                if column is not None:
+                    columns.append(column)
+                    self.coverage.unregistered.append(path)
+                    self.coverage.written[path] = [name]
+                else:
+                    self._unregistered_settings(path, prefix, rows, name)
+                return
         numeric = all(isinstance(v, np.ndarray) and v.dtype.kind in "fiub" for v in values)
         complete = len(values) == len(rows)
         if complete and all(isinstance(v, str) for v in values):
@@ -421,9 +447,27 @@ class _Normalizer:
             self._unregistered_settings(path, prefix, rows, name)
             return
         self.coverage.unregistered.append(path)
-        new = self.columns_for(field, [row[name] for row in rows])
+        new = self.columns_for(field, cells)
         columns += new
         self.coverage.written[path] = [column.name for column in new]
+
+    def _recovered_numeric(self, path, name, cells, populated):
+        tails = {value.shape[1:] for value in populated}
+        if len(tails) > 1 and any(value.ndim != 2 for value in populated):
+            return None
+        dtype = np.result_type(*populated)
+        if dtype.kind == "f" and dtype.itemsize < 4:
+            dtype = np.dtype("float32")
+        arrays = [
+            coerce(value, dtype.name, file=self.file, field=path, row=row) if dtype.kind == "f" else value.astype(dtype)
+            for row, value in enumerate(cells) if _has_content(value)
+        ]
+        # Preserve channels for constant-width arrays and use a nested index for variable-width matrices.
+        outer = _ragged_index([len(value) if _has_content(value) else 0 for value in cells])
+        if len(tails) == 1:
+            return Column(name, dtype.name, UNREGISTERED, np.concatenate(arrays), outer)
+        inner = _ragged_index([array.shape[1] for array in arrays for _ in array])
+        return Column(name, dtype.name, UNREGISTERED, np.concatenate([array.ravel() for array in arrays]), inner, outer)
 
     @staticmethod
     def _frame_rows(row):
@@ -442,7 +486,12 @@ class _Normalizer:
                 self._walk_settings(item, path, f"{key}({index + 1})")
             return
         if field is not None and field.destination == "drop":
-            self.coverage.dropped[path] = field.notes
+            if _surveyed_empty(field) and _has_content(value):
+                self.coverage.dropped.pop(path, None)
+                self.coverage.unregistered.append(path)
+                self._add_setting(key, value, UNREGISTERED, path)
+            elif path not in self.coverage.unregistered:
+                self.coverage.dropped[path] = field.notes
             return
         if isinstance(value, dict):
             if field is not None and field.destination == "structural":
@@ -787,7 +836,10 @@ class _Normalizer:
                 if name == "rig":
                     for member, member_value in value.items():
                         first_value = first.get(member, ABSENT)
-                        destination = getattr(self.registry.get(RIG + member), "destination", None)
+                        rig_field = self.registry.get(RIG + member)
+                        destination = getattr(rig_field, "destination", None)
+                        if destination == "drop" and _surveyed_empty(rig_field):
+                            continue
                         if destination != "settings" and encode_setting(member_value) != encode_setting(first_value):
                             self._add_setting(f"log.version({number}).rig.{member}", member_value, "Differs from log.version(1).", RIG + member)
                 elif name not in ("mazes", "variables", "worlds") and encode_setting(value) != encode_setting(first):

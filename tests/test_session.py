@@ -712,6 +712,28 @@ class TestCoverage:
         assert "log.block.trial.comment" in coverage.dropped
         assert "log.block" in coverage.structural
 
+    def test_surveyed_empty_trial_fields_keep_populated_values_in_a_ragged_column(self):
+        log = make_log([make_block([
+            make_trial(measuredVoltage=np.array([[0.125, 0.25]], dtype="float32"), comment="recorded"),
+            make_trial(start=9.0, measuredVoltage=np.empty((0, 0))),
+        ])])
+        session = _normalize(log)
+        column = _column(session.trials, "measuredVoltage")
+        assert column.data.tolist() == [[0.125, 0.25]]
+        assert column.index.tolist() == [1, 1]
+        assert "log.block.trial.measuredVoltage" not in session.coverage.dropped
+        assert _column(session.trials, "comment").data.tolist() == ["recorded", ""]
+
+    def test_surveyed_empty_struct_and_camera_setting_keep_populated_values(self):
+        log = make_log()
+        log["version"]["mazes"][0]["color"] = {"wall": np.array([[1.0, 0.5, 0.0]])}
+        log["version"]["rig"]["top_cam_format"] = "format"
+        session = _normalize(log)
+        settings = {key: value for key, value, _ in session.settings}
+        color = next(value for key, value in settings.items() if key.endswith(".color"))
+        assert json.loads(color) == {"wall": [[1.0, 0.5, 0.0]]}
+        assert settings["log.version.rig.top_cam_format"] == "format"
+
     def test_unregistered_trial_scalar_becomes_a_column_and_is_reported(self):
         session = _normalize(make_log([make_block(make_trial(newField=single(1.5)))]))
         assert _column(session.trials, "newField").data.dtype == np.float32
