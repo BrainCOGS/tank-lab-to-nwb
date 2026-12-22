@@ -382,20 +382,23 @@ def _add_planes(nwbfile, prepared, imaging, max_frames_per_plane):
 
 def _add_gating_trace(nwbfile, prepared, limit=None):
     acquisition = prepared.acquisition
+    """Add the channel 2 means, and return them (None without channel 2)."""
     if acquisition.gating_offsets is None:
-        return
+        return None
     # A stub keeps the same frame prefix across imaging and gating.
     count = _limited(prepared.frame_times.size, None if limit is None else limit * acquisition.layout.n_planes)
+    means = read_gating_means(acquisition, np.arange(count))
     nwbfile.add_acquisition(
         TimeSeries(
             name="PhotostimGating",
-            data=_compressed(read_gating_means(acquisition, np.arange(count))),
+            data=_compressed(means),
             timestamps=_compressed(prepared.frame_times[:count]),
             unit="a.u.",
             description="Per-frame mean of ScanImage channel 2 (red PMT off), over the full page in acquisition order. "
             "Mark Ioffe's preprocessing identifies gated frames with mean < -100.",
         )
     )
+    return means
 
 
 def build_imaging_nwbfile(prepared, metadata=None, imaging=None, max_frames_per_plane=None, extra_alignment_rows=()):
