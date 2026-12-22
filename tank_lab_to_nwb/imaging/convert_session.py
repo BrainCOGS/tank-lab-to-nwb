@@ -21,6 +21,16 @@ def _expand(sources):
     return [path for source in map(Path, sources) for path in (find_tiffs(source) if source.is_dir() else [source])]
 
 
+def add_packet_range(parser):
+    """The --packets option, for an acquisition that also holds packets the log can't account for."""
+
+    def packet_range(text):
+        first, stop = (int(part) for part in text.split(":"))
+        return first, stop
+
+    parser.add_argument("--packets", type=packet_range, metavar="FIRST:STOP", help="Align on these I2C packets only (0-based), and record that. For an acquisition that also holds packets the log can't account for.")
+
+
 def convert(log, output, tiffs, stub=None, allow_incomplete=False):
     """Convert, verify and report, and return the path of the file. Refuses to start without room for raw frames at their full size."""
     log, output, tiffs = Path(log), Path(output), _expand(tiffs)

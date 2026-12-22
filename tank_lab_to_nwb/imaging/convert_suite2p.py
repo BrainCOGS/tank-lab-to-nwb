@@ -19,12 +19,12 @@ from pathlib import Path
 import h5py
 
 from .convert import NoBehaviorPacketsError, conversion_report
-from .convert_session import _expand
+from .convert_session import _expand, add_packet_range
 from .suite2p import _mat_source, _relative, _roots, _sources, convert_suite2p, resolve_suite2p_source, source_base
 from .suite2p_artifacts import artifact_inventory, verify_combined
 
 
-def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=()):
+def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=(), packet_range=None):
     """Write and verify, then report source inventory and measured alignment beside NWB.
 
     `extras` add more to the file, such as photostim.PhotostimSession; see build_suite2p_nwbfile.
@@ -43,7 +43,7 @@ def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=F
     path = staging / "suite2p.nwb"
     base = source_base(roots)
     combined = {_relative(folder, base) if len(roots) > 1 else ".": verify_combined(folder) for folder in roots}
-    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras)
+    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras, packet_range=packet_range)
     with h5py.File(path) as f:
         evidence = (
             {"checked": "TIFF file order and per-file frame counts", "pixel_identity_verified": False}
@@ -92,6 +92,7 @@ def main():
     parser.add_argument("--extra-suite2p", type=Path, action="append", default=[], help="Another Suite2p output folder of this acquisition, such as one per split ROI folder.")
     parser.add_argument("--raw-nwb", type=Path, help="The raw TIFF NWB file of this acquisition, to check and record.")
     parser.add_argument("--allow-incomplete", action="store_true", help="Convert TIFFs that can't be shown to be the whole acquisition, such as split copies without ScanImage settings, and record that.")
+    add_packet_range(parser)
     args = parser.parse_args()
     try:
         path = convert(
@@ -102,6 +103,7 @@ def main():
             raw_nwb=args.raw_nwb,
             extra=args.extra_suite2p,
             allow_incomplete=args.allow_incomplete,
+            packet_range=args.packets,
         )
     except NoBehaviorPacketsError as error:
         parser.exit(2, f"{error}\n")

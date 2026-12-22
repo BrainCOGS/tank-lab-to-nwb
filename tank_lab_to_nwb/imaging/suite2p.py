@@ -875,12 +875,12 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     return nwb
 
 
-def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=()):
+def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=(), packet_range=None):
     """Write, then independently verify; no upload or automatic organization. `root` is one Suite2p folder or several."""
     from pynwb import NWBHDF5IO
     from .convert import prepare_session
 
-    prepared = prepare_session(log, tiffs, file=file, allow_incomplete=allow_incomplete)
+    prepared = prepare_session(log, tiffs, file=file, allow_incomplete=allow_incomplete, packet_range=packet_range)
     root = resolve_suite2p_source(root, tiffs)
     from .suite2p_mapping import prove_frame_mapping
 

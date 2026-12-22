@@ -154,7 +154,9 @@ def check_scanimage_tables(scanimage, prepared, headers, extra_alignment_rows=()
         _equal(frames["clock_run"][()], prepared.frame_run, "frames.clock_run")
     table = scanimage["scanimage_i2c_packets"]
     _check_packets(table, packets)
-    _equal(table["elapsed"][()], prepared.packet_elapsed, "packet elapsed times")
+    elapsed, outside = table["elapsed"][()], np.isnan(prepared.packet_elapsed)  # outside a given packet range
+    _equal(np.isnan(elapsed), outside, "packets without an elapsed time")
+    _equal(elapsed[~outside], prepared.packet_elapsed[~outside], "packet elapsed times")
     _equal(table["session_time"][()], prepared.packet_times, "packet session times")
     _equal(table["used_in_fit"][()], prepared.packet_used, "used_in_fit")
     files = scanimage["scanimage_files"]

@@ -81,6 +81,7 @@ class ImagingAlignment:
     frame_times: FrameTimes
     labels: dict
     source_digest: str = ""
+    packet_range: tuple | None = None  # (first, stop) of the packets used, when that isn't all of them
 
 
 def alignment_input_digest(acquisition, clock):
@@ -108,14 +109,27 @@ def alignment_input_digest(acquisition, clock):
     return digest.hexdigest()
 
 
-def align(acquisition, log):
-    """Align one acquisition to its log with u19_alignment, strictly: a wrong log or a failed quality check raises."""
+def align(acquisition, log, packet_range=None):
+    """Align one acquisition to its log with u19_alignment, strictly: a wrong log or a failed quality check raises.
+
+    `packet_range`, (first, stop), aligns on those packets only, for an acquisition that also holds packets this log can't
+    account for, such as those of the session before it. The packets in the range get every check. The others get no
+    elapsed time, aren't fit and label no frame.
+    """
     clock = iteration_clock(log)
+    digest = alignment_input_digest(acquisition, clock)
+    n_packets = acquisition.packets["timestamp"].size
+    first, stop = packet_range or (0, n_packets)
+    if packet_range is not None:
+        if not 0 <= first < stop <= n_packets:
+            raise AlignmentError(f"the packet range {first}:{stop} doesn't lie in the acquisition's {n_packets} packets")
+        acquisition = replace(acquisition, packets={name: column[first:stop] for name, column in acquisition.packets.items()})
     packets = acquisition.packets
-    elapsed = match_packets(packets, clock)
+    elapsed = np.full(n_packets, np.nan)
+    elapsed[first:stop] = match_packets(packets, clock)
     found = fit_frame_times(acquisition.frames["timestamp"], acquisition.frames["acquisition_number"], packets, clock)
     labels = frame_labels(acquisition, clock.trials_per_block, clock)
-    return ImagingAlignment(clock, elapsed, found, labels, alignment_input_digest(acquisition, clock))
+    return ImagingAlignment(clock, elapsed, found, labels, digest, None if packet_range is None else (first, stop))
 
 
 def gate_residuals_ms(fit, times, elapsed, iterations):
@@ -248,7 +262,7 @@ def _fit_rows(prepared):
     several = len(prepared.fits) > 1
     rows = [("fit.runs", json.dumps(sorted(prepared.fits)), "ViRMEn clock runs this acquisition's packets reach, each fit separately because ViRMEn's elapsed clock restarted. A frame uses the run of the latest packet at or before it. Frames before the first packet use that packet's run (scanimage_frames.clock_run).")] if several else []
     for run, fit in prepared.fits.items():
-        these = prepared.packet_run == run
+        these = (prepared.packet_run == run) & np.isfinite(prepared.packet_elapsed)
         low, high = gate_residuals_ms(fit, packets["timestamp"][these], prepared.packet_elapsed[these], packets["iteration"][these])
         key = f"fit.run{run}." if several else "fit."
         which = f" Of ViRMEn clock run {run}." if several else ""
@@ -298,6 +312,7 @@ def alignment_rows(prepared):
         ("labels.aborted_trials", json.dumps([f"{block}/{trial}" for block, trial in prepared.labels.get("aborted", [])]), "Trials (block/trial) whose packets name the trial after the block's last logged one: the trial running when ViRMEn stopped the block. Their frames get no behavior labels. As in the pipeline's MATLAB, this is checked in each contiguous run of a block's frames, not over the whole block."),
         ("fit.method", METHOD, "How frames were put on the behavior clock. No wall clock is involved. The fit and the labels are u19_alignment's, the code the U19 pipeline uses."),
         ("fit.quality_check", QC, "What a line had to pass to be written."),
+        *([] if prepared.alignment.packet_range is None else [("fit.packet_range", "{}:{} of {}".format(*prepared.alignment.packet_range, acquisition.packets["timestamp"].size), "The rows of scanimage_i2c_packets this alignment uses, as start:stop, chosen by whoever ran the conversion because the log can't account for the others. Those have no elapsed time, aren't in the fit, and label no frame.")]),
         *_fit_rows(prepared),
         ("fit.send_latency", "not measured", SEND_LATENCY),
         ("fit.frame_time_meaning", "start of frame", "Each timestamp marks the start of a frame; later lines in it were scanned up to one frame period later. The animal saw each iteration after a display delay that isn't measured."),
