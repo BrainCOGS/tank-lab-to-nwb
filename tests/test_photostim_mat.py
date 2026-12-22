@@ -113,3 +113,20 @@ def test_trace_slice_refuses_files_it_does_not_have(tmp_path):
     _export(tmp_path / "s2p.mat", ["a_00001.tif"], [3])
     with pytest.raises(PhotostimError, match="dark_00001.tif"):
         mark_trace_slice(tmp_path / "s2p.mat", ["dark_00001.tif"])
+
+
+def test_an_older_selection_names_its_arrays_by_date(files):
+    sel = _selection()
+    old = dict(patterns_inorder=sel["patterns_inorder"], rois_tostim_060823=sel["rois_tostim_selection1"], rois_tostim_060823_allinfo=sel["rois_tostim_selection1_allinfo"])
+    savemat(files / "old.mat", old)
+    selection = load_mark_selection(files / "old.mat", ZS, stimulation_sessions=[])
+    np.testing.assert_array_equal(selection.roi_global, [13, 1, 32])
+    assert "rois_tostim_060823" in selection.sources[0]["rule"]
+
+
+def test_a_selection_with_two_candidate_arrays_is_refused(files):
+    sel = _selection()
+    two = dict(sel, rois_tostim_other=sel["rois_tostim_selection1"], rois_tostim_other_allinfo=sel["rois_tostim_selection1_allinfo"])
+    savemat(files / "two.mat", two)
+    with pytest.raises(PhotostimError, match="rois_tostim"):
+        load_mark_selection(files / "two.mat", ZS, stimulation_sessions=[])

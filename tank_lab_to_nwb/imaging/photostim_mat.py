@@ -43,18 +43,32 @@ def _planes(z, zs, where):
     return plane
 
 
+def _names(struct):
+    return list(struct) if isinstance(struct, dict) else list(getattr(struct, "_fieldnames", []))
+
+
+def selection_name(struct, where):
+    """The selection's array: rois_tostim_selection1, or in older files rois_tostim_<date> (with its _allinfo twin)."""
+    names = _names(struct)
+    found = [n for n in names if n.startswith("rois_tostim_") and not n.endswith("_allinfo") and f"{n}_allinfo" in names]
+    if len(found) != 1:
+        raise PhotostimError(f"{where}: expected one rois_tostim_* array with its _allinfo twin, found {found}")
+    return found[0]
+
+
 def _selection_arrays(struct, zs, where):
     """Selection order: x, y, z (um), 0-based plane and plane-local ROI, 1-based global ROI, class code."""
     patterns = np.atleast_2d(_field(struct, "patterns_inorder", where)).astype("float64")
-    chosen = np.atleast_2d(_field(struct, "rois_tostim_selection1", where)).astype("int64")
-    info = np.atleast_2d(_field(struct, "rois_tostim_selection1_allinfo", where)).astype("float64")
+    name = selection_name(struct, where)
+    chosen = np.atleast_2d(_field(struct, name, where)).astype("int64")
+    info = np.atleast_2d(_field(struct, f"{name}_allinfo", where)).astype("float64")
     if not (patterns.shape[0] == chosen.shape[0] == info.shape[0]) or info.shape[1] < 5 or chosen.shape[1] < 2:
         raise PhotostimError(f"{where}: the selection's arrays don't have one row per target")
     if not np.array_equal(info[:, 4], chosen[:, 0]):
-        raise PhotostimError(f"{where}: rois_tostim_selection1_allinfo column 5 isn't the selected ROI of rois_tostim_selection1")
+        raise PhotostimError(f"{where}: {name}_allinfo column 5 isn't the selected ROI of {name}")
     if not np.allclose(info[:, :3], patterns):
-        raise PhotostimError(f"{where}: rois_tostim_selection1_allinfo columns 1-3 aren't patterns_inorder")
-    return dict(
+        raise PhotostimError(f"{where}: {name}_allinfo columns 1-3 aren't patterns_inorder")
+    return dict(name=name, 
         x=patterns[:, 0], y=patterns[:, 1], z=patterns[:, 2], plane=_planes(patterns[:, 2], zs, where),
         roi=info[:, 3].astype("int64") - 1, roi_global=chosen[:, 0], class_code=chosen[:, 1],
     )
@@ -93,7 +107,7 @@ def load_mark_targets(neworder, processed, zs, imaging_day):
         class_code=selection["class_code"][rows], pixel_x=pixels[:, 0], pixel_y=pixels[:, 1], pixel_plane=pixels[:, 2].astype("int64") - 1,
         candidates=candidates, imaging_day=dict(imaging_day),
         sources=[
-            dict(role="rig order and imaging-day selection", file=neworder.name, sha256=_sha256(neworder), rule="new_random_order (row k: imaging-day target), pat (programmed um), ttroi.rois_tostim_selection1 (global ROI, class) and _allinfo (column 4: plane-local ROI, 1-based); plane from z"),
+            dict(role="rig order and imaging-day selection", file=neworder.name, sha256=_sha256(neworder), rule=f"new_random_order (row k: imaging-day target), pat (programmed um), ttroi.{selection['name']} (global ROI, class) and _allinfo (column 4: plane-local ROI, 1-based); plane from z"),
             dict(role="stimulation-day target positions and ROI candidates", file=processed.name, sha256=_sha256(processed), rule="pattern_pix (x, y pixels and plane, 1-based); ov{k} rows: overlap, plane-local ROI, plane (1-based)"),
         ],
     )
@@ -107,7 +121,7 @@ def load_mark_selection(path, zs, stimulation_sessions):
     return Selection(
         x_um=s["x"], y_um=s["y"], z_um=s["z"], plane=s["plane"], roi=s["roi"], roi_global=s["roi_global"], class_code=s["class_code"],
         stimulation_sessions=list(stimulation_sessions),
-        sources=[dict(role="imaging-day selection", file=path.name, sha256=_sha256(path), rule="patterns_inorder (um), rois_tostim_selection1 (global ROI, class), _allinfo column 4 (plane-local ROI, 1-based); plane from z")],
+        sources=[dict(role="imaging-day selection", file=path.name, sha256=_sha256(path), rule=f"patterns_inorder (um), {s['name']} (global ROI, class), {s['name']}_allinfo column 4 (plane-local ROI, 1-based); plane from z")],
     )
 
 
