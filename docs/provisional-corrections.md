@@ -11,6 +11,9 @@ change is acceptable. Each is off by default and has to be asked for.
 | Mask rounding | `round_masks=True` in `imaging.convert_suite2p` | `--round-masks` | Writes a Suite2p folder's float64 mask weights (`lam`) as float32, which is what NWB's pixel masks hold. Only masks are rounded; each plane's largest relative change is recorded (at most 6e-8, float32's own precision), and `stat_lam` and the archived `stat.npy` keep the unrounded weights |
 | Counter order | `restore_counter_order=True` in `ephys.convert_session` | `--restore-counter-order` | Converts a NIDQ session whose iteration counter was recorded once per iteration but with values out of order. Every iteration keeps a measured time, and those out of order are flagged with their possible error |
 
+One more choice is recorded elsewhere: `--packets FIRST:STOP` aligns an imaging recording on some of its packets, for example
+when it spans two logs. See [imaging-timing.md](imaging-timing.md); the alignment row `fit.packet_range` records it.
+
 ## After the end of behavior
 
 The end of behavior is the end of the session. What goes wrong later needs no confirmation, and its `status` is
@@ -34,6 +37,9 @@ With a probe cut:
 Iterations whose pulse a OneBox lost get an estimated time and are flagged, by default. The `status` is `accepted: missing
 OneBox pulses are estimated and flagged, by the rule settled on 2026-12-22`. `--no-estimate-missing-pulses` refuses such a
 session. See [ephys-timing.md](ephys-timing.md#missing-onebox-pulses).
+
+Iterations whose write a NIDQ's iteration counter skips are treated the same way, also by default, but the `status` is
+provisional. See [ephys-timing.md](ephys-timing.md#missing-counter-writes).
 
 ## `numTrials` of older logs
 

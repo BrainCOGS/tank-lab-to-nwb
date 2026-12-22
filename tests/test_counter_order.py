@@ -8,7 +8,7 @@ from tank_lab_to_nwb.corrections import PROVISIONAL, read_corrections
 from tank_lab_to_nwb.ephys import convert_session, verify
 from tank_lab_to_nwb.ephys import spikeglx as sg
 from tank_lab_to_nwb.ephys.convert_session import session_parser
-from tank_lab_to_nwb.ephys.counter_order import CounterOrderError, counter_writes, restore_order
+from tank_lab_to_nwb.ephys.counter_order import CounterOrderError, counter_writes, fill_gaps, restore_order
 from tank_lab_to_nwb.ephys.session import SessionSyncError, build_session_sync
 from tank_lab_to_nwb.virmen.verify import RoundTripError
 from tests.test_ephys_convert import session  # noqa: F401
@@ -103,7 +103,7 @@ def converted(session, monkeypatch, **options):  # noqa: F811
 
 def test_a_session_out_of_order_converts_only_when_asked(session, monkeypatch):  # noqa: F811
     before = swap(session, 2, (40, 43))
-    with pytest.raises(SessionSyncError, match="pulse matching fails"):
+    with pytest.raises(SessionSyncError, match="--restore-counter-order"):
         build_session_sync(session["raw"], session["log"], file="log.mat")
     path = converted(session, monkeypatch, restore_counter_order=True)
     offset = sum(e.size for e in before.edges[:2])
@@ -141,3 +141,100 @@ def test_the_check_catches_a_hidden_swap(session, monkeypatch, column, message):
         data[first] = data[first] + 3 if column == "edge_sample" else 0
         with pytest.raises(RoundTripError, match=message):
             verify._check_order(f, sync)
+
+
+def test_writes_that_come_out_in_a_burst_are_read_before_the_next_one(session, monkeypatch):  # noqa: F811
+    """Held-up writes can follow each other within 0.6 ms (seen on a rig): each still reads its own value."""
+    before = swap(session, 2, (40, 43))
+    path = next(session["raw"].glob("*.nidq.bin"))
+    data = np.memmap(path, dtype="<i2", mode="r+").reshape(-1, sg.open_stream(path).n_channels)
+    edge, following = before.edges[1][60], before.edges[1][61]
+    data[edge : following - 3, 0] = data[edge - 1, 0]  # iteration 61's write waits until 3 samples before the next
+    data.flush()
+    with h5py.File(converted(session, monkeypatch, restore_counter_order=True), "r") as f:
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        at = before.edges[0].size + 60
+        assert table["edge_sample"][at] == following - 3 and not table["uncertain"][at]
+
+
+def _hide(session, iterations):  # noqa: F811
+    """Hold the counter at the value before for (trial, iteration) pairs, counted from 0, in the fixture's own recording."""
+    before = build_session_sync(session["raw"], session["log"], file="log.mat")
+    path = next(session["raw"].glob("*.nidq.bin"))
+    data = np.memmap(path, dtype="<i2", mode="r+").reshape(-1, sg.open_stream(path).n_channels)
+    for trial, i in sorted(iterations):
+        edges = before.edges[trial]
+        part = slice(edges[i], edges[i + 1] if i + 1 < edges.size else None)
+        data[part, 0] = data[part, 0] & ~(63 << 2) | data[edges[i] - 1, 0] & 63 << 2
+    data.flush()
+    return before
+
+
+@pytest.mark.parametrize("hidden", [[40], [40, 41, 42], [1], [149], [10, 80, 149], [62, 63, 64]], ids=str)
+def test_a_skipped_value_says_which_iteration_is_missing(hidden):
+    values, samples, trial_samples, logged = recording()
+    at = 150 + np.array(hidden)
+    keep = np.setdiff1d(np.arange(values.size), at)
+    match, edge = fill_gaps(values[keep], samples[keep], trial_samples, logged, RATE, 60.0)
+    assert np.flatnonzero(match.missing).tolist() == at.tolist() and match.trials == [1]
+    np.testing.assert_array_equal(edge[keep], samples[keep])
+    np.testing.assert_array_equal(match.seconds[keep], (samples[keep] - 0.5) / RATE)
+    np.testing.assert_allclose(match.seconds[at], (samples[at] - 0.5) / RATE, atol=0.0003)
+    assert np.array_equal(match.possible_error > 0, match.missing) and not match.uncertain.any()
+
+
+def test_the_last_write_of_a_session_can_be_late_until_the_recording_ends():
+    values, samples, trial_samples, logged = recording()
+    for cleared in (False, True):  # ViRMEn may still clear the lines when it ends
+        v, at = (np.append(values[:-1], 0), np.append(samples[:-1], samples[-1] + 100)) if cleared else (values[:-1], samples[:-1])
+        match, _ = fill_gaps(v, at, trial_samples, logged, RATE, 60.0)
+        assert np.flatnonzero(match.missing).tolist() == [values.size - 1]
+        assert match.latest[-1] == pytest.approx(60.0, abs=0.01)
+
+
+def test_gaps_the_values_dont_explain_are_refused():
+    values, samples, trial_samples, logged = recording()
+    keep = lambda *drop: np.setdiff1d(np.arange(values.size), drop)  # noqa: E731
+    with pytest.raises(CounterOrderError, match="too many to tell"):
+        fill_gaps(values[(k := keep(*range(170, 240)))], samples[k], trial_samples, logged, RATE, 60.0)
+    swapped = values.copy()
+    swapped[[190, 191]] = values[[191, 190]]
+    with pytest.raises(CounterOrderError, match="out of order"):
+        fill_gaps(swapped[(k := keep(200))], samples[k], trial_samples, logged, RATE, 60.0)
+    with pytest.raises(CounterOrderError, match="counter writes for"):
+        fill_gaps(np.insert(values, 200, 7), np.insert(samples, 200, samples[200] - 10), trial_samples, logged, RATE, 60.0)
+    late = samples.copy()
+    late[210:300] += int(0.05 * RATE)
+    with pytest.raises(CounterOrderError, match="don't follow the log"):
+        fill_gaps(values[(k := keep(200))], late[k], trial_samples, logged, RATE, 60.0)
+
+
+def test_a_session_whose_counter_skips_iterations_converts_with_them_flagged(session, monkeypatch):  # noqa: F811
+    before = _hide(session, [(1, 60), (4, session["schedule"][4][1].size - 1)])
+    with pytest.raises(SessionSyncError, match="pulse matching fails"):
+        build_session_sync(session["raw"], session["log"], file="log.mat", estimate_missing_pulses=False)
+    with h5py.File(converted(session, monkeypatch), "r") as f:
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        true, missing = np.concatenate(before.edges), [before.edges[0].size + 60, sum(e.size for e in before.edges) - 1]
+        source = table["time_source"].asstr()[:]
+        assert np.flatnonzero(source != "measured pulse").tolist() == missing and np.flatnonzero(table["edge_sample"][:] == -1).tolist() == missing
+        rest = np.delete(np.arange(true.size), missing)
+        np.testing.assert_array_equal(table["edge_sample"][:][rest], true[rest])
+        np.testing.assert_array_equal(table["time"][:][rest], np.concatenate(before.iteration_seconds)[rest])
+        assert abs(table["time"][:][missing[0]] - np.concatenate(before.iteration_seconds)[missing[0]]) < 0.003
+        (row,) = read_corrections(f)
+        assert row["status"] == PROVISIONAL and row["count"] == "2 iterations" and "Estimated: trial 2: 61" in row["what"]
+
+
+def test_the_check_catches_a_measured_flag_on_another_iterations_write(session, monkeypatch):  # noqa: F811
+    _hide(session, [(1, 60)])
+    path = converted(session, monkeypatch)
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat")
+    with h5py.File(path, "r+") as f:
+        assert verify._check_estimates(f, sync) == 1
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        at = int(np.flatnonzero(table["edge_sample"][:] == -1)[0])
+        for name in ("edge_sample", "time_source"):  # move the gap by one
+            table[name][at], table[name][at + 1] = table[name][at + 1], table[name][at]
+        with pytest.raises(RoundTripError, match="own number"):
+            verify._check_estimates(f, sync)

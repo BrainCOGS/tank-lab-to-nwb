@@ -42,7 +42,7 @@ from ..virmen.interface import aligned_session
 from ..virmen.loader import load_log, ran_trials, records
 from ..virmen.session import normalize_log
 from . import spikeglx as sg
-from .counter_order import COUNTS, CounterOrderError, counter_writes, restore_order
+from .counter_order import COUNTS, CounterOrderError, counter_writes, fill_gaps, restore_order
 from .pulse_gaps import PulseGapError, match_pulses
 
 # Pipeline rule (BehaviorSync.make): before this date the iteration count is a digital word, which U19 no longer supports.
@@ -313,6 +313,31 @@ def _match_out_of_order(trial_line, counter, rate, trials):
     return np.split(indices, ends[:-1]), np.split(edge, ends[:-1]), match
 
 
+def _match_counter_gaps(trial_line, counter, rate, trials):
+    """Match a NIDQ's counter writes to the log when some are missing: (indices, edges, PulseMatch), or None if none is."""
+    starts, _ = pulses.get_idx_trial_start(trial_line)
+    match, edge = fill_gaps(*counter_writes(counter, rate), starts + 1, [start + times for start, times in trials], rate, counter.size / rate)
+    if not match.missing.any():
+        return None
+    first_lag, later_lag = pulses.pipeline_index_lag("counter_bit0", rate)
+    ends = np.cumsum([times.size for _, times in trials])
+    indices = np.rint(match.seconds * rate + 0.5).astype(np.int64) - later_lag
+    indices[ends - [times.size for _, times in trials]] = starts + 1 - first_lag
+    return np.split(indices, ends[:-1]), np.split(edge, ends[:-1]), match
+
+
+def _counter_gap_correction(match, counts):
+    n, error = int(match.missing.sum()), match.possible_error
+    return Correction(
+        f"{n} of {match.missing.size} logged iterations have no write of ViRMEn's iteration counter in the NIDQ recording, and their times are estimates, not measurements, "
+        "from ViRMEn's logged times and the usual delay to the write. The counter's value names the iteration, so it says exactly which ones are missing, and every recorded write keeps its measured time. "
+        f"Possible error: median {np.median(error[match.missing]) * 1e3:.1f} ms, at most {error.max() * 1e3:.1f} ms (time_source and possible_error in ephys_iteration_edges). "
+        f"Estimated: {_listed(match.missing, counts)}",
+        f"{n} iterations",
+        "the counter skips these values, or stops before the log does. Every trial has its own pulse, and every recorded write follows the log",
+    )
+
+
 def _order_correction(match, counts):
     n, error = int(match.uncertain.sum()), match.possible_error
     return Correction(
@@ -449,7 +474,9 @@ def build_session_sync(
     after its last logged iteration are left out and noted, provided every other pulse matches the log.
     `drop_unlogged_pulses=False` refuses such a session instead.
     A OneBox loses some iteration pulses. When every trial has its pulse, the iterations without one get an estimated
-    time and are flagged; `estimate_missing_pulses=False` refuses such a session instead. A NIDQ is never estimated.
+    time and are flagged; `estimate_missing_pulses=False` refuses such a session instead. The same holds
+    for a NIDQ that records ViRMEn's iteration counter, whose values say which iterations are missing. A NIDQ with one
+    pulse per iteration is never estimated.
     """
     session_folder = Path(session_folder)
     if isinstance(log_path, (str, Path)):
@@ -465,7 +492,7 @@ def build_session_sync(
     # A OneBox's sync wave is in its SY word, read later; the digital word isn't needed after this.
     sync_edges = _nidq_sync_edges(sync_stream, word) if sync_stream.kind == "nidq" else None
     counter = None
-    if restore_counter_order and sync_stream.kind == "nidq" and lines["source"] == "digital":
+    if (restore_counter_order or estimate_missing_pulses) and sync_stream.kind == "nidq" and lines["source"] == "digital":
         counter = ((word >> int(lines["iteration"].rsplit(" ", 1)[1])) & (COUNTS - 1)).astype(np.uint8)
     del word
     trials = saved_trials(log)
@@ -494,15 +521,21 @@ def build_session_sync(
                 raise SessionSyncError(f"{sync_stream.bin_path}: iteration pulses are missing, and the ones there can't be matched to the log: {error}") from error
     counts_match = [np.size(v) for v in result.iteration_idx_vector] == [times.size for _, times in trials]
     if counter is not None and result.mode == "counter_bit0" and not (result.regular_sync_status == 1 and counts_match):
-        try:
-            gaps = _match_out_of_order(trial_line, counter, sync_stream.rate, trials)
-        except CounterOrderError as error:
-            raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's pulse matching fails, and the counter can't be put back in order: {error}") from error
+        refused = []
+        for wanted, resolve in ((estimate_missing_pulses, _match_counter_gaps), (restore_counter_order, _match_out_of_order)):
+            if wanted and gaps is None:
+                try:
+                    gaps = resolve(trial_line, counter, sync_stream.rate, trials)
+                except CounterOrderError as error:
+                    refused.append(str(error))
+        if gaps is None and refused and not allow_virmen_borrowed:
+            hint = "" if restore_counter_order else ". If its values are only out of order, --restore-counter-order puts them back"
+            raise SessionSyncError(f"{sync_stream.bin_path}: the pipeline's pulse matching fails, and the iteration counter doesn't settle it: {'; '.join(refused)}{hint}")
     del counter
     if gaps is not None:
         if iteration_time != "edge":
             raise SessionSyncError(f"{sync_stream.bin_path}: iteration pulses are missing or out of order. That is resolved only with iteration_time 'edge', not {iteration_time!r}")
-        vectors, (indices, _, _) = ("estimated_gaps" if sync_stream.kind == "obx" else "restored_order"), gaps
+        vectors, (indices, _, _) = ("estimated_gaps" if gaps[2].missing.any() or sync_stream.kind == "obx" else "restored_order"), gaps
     elif result.regular_sync_status == 1 or result.fixed_sync_status == 1:
         vectors, indices = ("regular" if result.regular_sync_status == 1 else "fixed"), result.iteration_idx_vector
     elif allow_virmen_borrowed:
@@ -560,7 +593,7 @@ def build_session_sync(
             AFTER_BEHAVIOR,
         ))
     if match is not None:
-        correction = _gap_correction if vectors == "estimated_gaps" else _order_correction
+        correction = _order_correction if vectors == "restored_order" else _gap_correction if sync_stream.kind == "obx" else _counter_gap_correction
         session.corrections.append(correction(match, [e.size for e in edges]))
     return SessionSync(clock, session, sync_stream, streams, result, vectors, iteration_time, indices, edges, seconds, trials, paired, shift, start, lines, cuts, match)
 
