@@ -30,6 +30,10 @@ OBJECTIVE = 15.0  # synthetic_tiff's SI.objectiveResolution
 POINTS = [(1.0, -0.5, 10, 12.5), (0.25, 2.0, 50, 15.0)]
 PLAN = [3, 3, 1, 1, 3, 2, 2, 3, 1, 1, 2, 2, 3, 3]
 GATED = {11, 12, 40, 41, 300, 301, 302}  # 1-based frame numbers, across the files and planes
+# A sequence restarted during the acquisition: gated frames 0-3 take entries 0, 1, 5, 6; after the restart, gated frames
+# 4-6 take entries 0, 1, 5 again. Without the restart, gated frame 5 would need entries 1 -> 5 in one frame.
+PLAN_R = [1, 2, 3, 3, 3, 2, 1, 2, 3, 1, 2, 1]
+GATED_R = {11, 12, 16, 17, 300, 301, 305}
 DARK_EPOCH = "[2026  7 15 12  0 30.500]"  # 40.5 s after the task acquisition's EPOCH
 DARK_PLAN = [3] * 4 + [2, 1, 3, 2, 2] + [3] * 4
 DARK_GATED = {5, 6, 8, 30}
@@ -64,6 +68,13 @@ def tiffs(tmp_path, log):
     folder = tmp_path / "tiffs"
     folder.mkdir()
     return write_acquisition(folder, 801, frames_per_file=300, packets=_frame_packets(log, 801), gating_pixels=_gating(GATED), software_text=_software(PLAN), artist_text=_artist())
+
+
+@pytest.fixture
+def restarted(tmp_path, log):
+    folder = tmp_path / "restarted"
+    folder.mkdir()
+    return write_acquisition(folder, 801, frames_per_file=300, packets=_frame_packets(log, 801), gating_pixels=_gating(GATED_R), software_text=_software(PLAN_R), artist_text=_artist())
 
 
 @pytest.fixture
@@ -138,9 +149,10 @@ def test_stimulation_day_tables_link_targets_presentations_and_rois(tmp_path, lo
         assert list(groups["function"].asstr()[()]) == ["point", "point", "park", "point"]
         sequence = module["sequence"]
         np.testing.assert_array_equal(sequence["stimulus"][()], PLAN)
-        delivered = sequence["delivered_frame"][()]
-        np.testing.assert_array_equal(delivered[[2, 3, 5, 6, 8, 9, 10]], [10, 11, 39, 40, 299, 300, 301])
-        assert np.all(delivered[[0, 1, 4, 7, 11, 12, 13]] == -1)
+        # One pass through the sequence: entries 2, 3, 5, 6, 8, 9, 10 delivered once each, the rest never.
+        np.testing.assert_array_equal(sequence["delivered_frames"][()], [10, 11, 39, 40, 299, 300, 301])
+        np.testing.assert_array_equal(sequence["delivered_frames_index"][()], [0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7, 7, 7])
+        np.testing.assert_array_equal(f["intervals/photostim_presentations/sequence_pass"][()], np.zeros(7))
         shown = f["intervals/photostim_presentations"]
         frames = np.array(sorted(GATED)) - 1
         np.testing.assert_array_equal(shown["frame"][()], frames)
@@ -160,15 +172,58 @@ def test_stimulation_day_tables_link_targets_presentations_and_rois(tmp_path, lo
         assert provenance["calibration.pow_target_consistent"] == "True"
 
 
-def test_reference_disagreements_are_counted_not_hidden(tmp_path, log, tiffs, run):
+def test_reference_disagreements_are_refused_unless_accepted(tmp_path, log, tiffs, run):
     reference = _frame_reference(801, GATED - {300} | {500}, {11: 1, 12: 2})
-    _, path = _convert(tmp_path, log, tiffs, run, [PhotostimSession(targets=targets(), reference=reference)])
+    with pytest.raises(PhotostimError, match="reference"):
+        _convert(tmp_path, log, tiffs, run, [PhotostimSession(targets=targets(), reference=reference)])
+    session = PhotostimSession(targets=targets(), reference=reference, accept_reference_disagreement=True)
+    _, path = _convert(tmp_path, log, tiffs, run, [session])
     with h5py.File(path) as f:
         module = f["processing/photostim"]
         provenance = dict(zip(module["provenance"]["key"].asstr()[()], module["provenance"]["value"].asstr()[()]))
         assert provenance["task.reference.gated_frames_only_here"] == "1"
         assert provenance["task.reference.gated_frames_only_in_reference"] == "1"
         assert int(provenance["task.reference.target_disagreements"]) == 5  # frames 12, 40, 41, 301 and 302 of the gated ones
+        assert provenance["task.reference.disagreement"].startswith("ACCEPTED")
+
+
+def test_a_restarted_sequence_needs_its_restart(tmp_path, log, restarted, run):
+    with pytest.raises(PhotostimError, match="restart"):
+        _convert(tmp_path, log, restarted, run, [PhotostimSession(targets=targets())])
+
+
+def test_restarts_need_their_record_and_must_be_needed(tmp_path, log, tiffs, restarted, run):
+    with pytest.raises(PhotostimError, match="restart_source"):
+        _convert(tmp_path, log, restarted, run, [PhotostimSession(restarts=[4])])
+    with pytest.raises(PhotostimError, match="isn't needed"):
+        _convert(tmp_path, log, tiffs, run, [PhotostimSession(restarts=[6], restart_source="made-up record")])
+
+
+def test_restart_moves_presentations_targets_and_delivered_frames(tmp_path, log, restarted, run):
+    reference = _frame_reference(801, GATED_R, {11: 1, 12: 2, 16: 2, 17: 1, 300: 1, 301: 2, 305: 2})
+    session = PhotostimSession(targets=targets(), reference=reference, restarts=[4], restart_source="made-up record")
+    prepared, path = _convert(tmp_path, log, restarted, run, [session])
+    assert not validate(path=str(path))
+    with h5py.File(path) as f:
+        shown = f["intervals/photostim_presentations"]
+        np.testing.assert_array_equal(shown["frame"][()], [10, 11, 15, 16, 299, 300, 304])
+        np.testing.assert_array_equal(shown["sequence_index"][()], [0, 1, 5, 6, 0, 1, 5])
+        np.testing.assert_array_equal(shown["sequence_pass"][()], [0, 0, 0, 0, 1, 1, 1])
+        np.testing.assert_array_equal(shown["stimulus"][()], [1, 2, 2, 1, 1, 2, 2])
+        np.testing.assert_array_equal(shown["target"][()], [0, 1, 1, 0, 0, 1, 1])
+        sequence = f["processing/photostim/sequence"]
+        np.testing.assert_array_equal(sequence["delivered_frames"][()], [10, 299, 11, 300, 15, 304, 16])
+        np.testing.assert_array_equal(sequence["delivered_frames_index"][()], [2, 4, 4, 4, 4, 6, 7, 7, 7, 7, 7, 7])
+        provenance = dict(zip(f["processing/photostim/provenance/key"].asstr()[()], f["processing/photostim/provenance/value"].asstr()[()]))
+        assert provenance["task.restarts"] == "4"
+        assert provenance["task.restart_source"] == "made-up record"
+        assert provenance["task.conflicts_without_restarts"] == "1"
+        assert provenance["task.reference.target_disagreements"] == "0"
+    verify_suite2p(prepared, path, run, restarted, extras=[session])
+    with h5py.File(path, "r+") as f:
+        f["processing/photostim/sequence/delivered_frames"][1] = 298
+    with pytest.raises(RoundTripError, match="delivered_frames"):
+        verify_suite2p(prepared, path, run, restarted, extras=[session])
 
 
 def test_targets_must_match_the_header_geometry(tmp_path, log, tiffs, run):
@@ -194,21 +249,43 @@ def test_without_targets_the_presentations_still_name_the_stimulus(tmp_path, log
 
 
 def test_imaging_day_marks_selected_rois_and_their_class(tmp_path, log, tiffs, run):
+    # The plane 1 ROI is selected twice, as targets 1 and 3 (a choice cell also picked as early+memory): both are kept.
     selection = Selection(
-        x_um=np.array([3.75, 15.0]), y_um=np.array([30.0, -7.5]), z_um=np.array([50.0, 10.0]),
-        plane=np.array([1, 0]), roi=np.array([0, 0]), roi_global=np.array([2, 1]), class_code=np.array([1, 6]),
+        x_um=np.array([3.75, 15.0, 3.75]), y_um=np.array([30.0, -7.5, 30.0]), z_um=np.array([50.0, 10.0, 50.0]),
+        plane=np.array([1, 0, 1]), roi=np.array([0, 0, 0]), roi_global=np.array([2, 1, 2]), class_code=np.array([1, 6, 5]),
         stimulation_sessions=["m0_20260715"], sources=[dict(role="selection", file="sel.mat", sha256="11", rule="rois_tostim_selection1")],
     )
-    _, path = _convert(tmp_path, log, tiffs, run, [TargetSelection(selection)])
+    session = TargetSelection(selection)
+    prepared, path = _convert(tmp_path, log, tiffs, run, [session])
     assert not validate(path=str(path))
     with h5py.File(path) as f:
         seg = f["processing/ophys/ImageSegmentation"]
-        np.testing.assert_array_equal(seg["PlaneSegmentation0/photostim_target"][()], [2])
-        np.testing.assert_array_equal(seg["PlaneSegmentation1/photostim_target"][()], [1])
-        np.testing.assert_array_equal(seg["PlaneSegmentation1/photostim_target_class"][()], [1])
+        for plane, targets_, classes in ((0, [2], [6]), (1, [1, 3], [1, 5])):
+            ps = seg[f"PlaneSegmentation{plane}"]
+            np.testing.assert_array_equal(ps["photostim_targets"][()], targets_)
+            np.testing.assert_array_equal(ps["photostim_targets_index"][()], [len(targets_)])
+            np.testing.assert_array_equal(ps["photostim_target_classes"][()], classes)
+            np.testing.assert_array_equal(ps["photostim_target_classes_index"][()], [len(classes)])
         table = f["processing/photostim/target_selection"]
-        np.testing.assert_array_equal(table["roi_global"][()], [2, 1])
-        assert list(table["class_label"].asstr()[()]) == [CLASS_LABELS[1], CLASS_LABELS[6]]
+        np.testing.assert_array_equal(table["roi_global"][()], [2, 1, 2])
+        assert list(table["class_label"].asstr()[()]) == [CLASS_LABELS[1], CLASS_LABELS[6], CLASS_LABELS[5]]
+        session.verify(f, prepared)
+    with h5py.File(path, "r+") as f:
+        f["processing/ophys/ImageSegmentation/PlaneSegmentation1/photostim_target_classes"][1] = 2
+    with h5py.File(path) as f, pytest.raises(RoundTripError, match="photostim_target_classes"):
+        session.verify(f, prepared)
+
+
+def test_imaging_day_unselected_rois_have_no_targets(tmp_path, log, tiffs, run):
+    selection = Selection(
+        x_um=np.array([15.0]), y_um=np.array([-7.5]), z_um=np.array([10.0]), plane=np.array([0]), roi=np.array([0]),
+        roi_global=np.array([1]), class_code=np.array([3]), stimulation_sessions=[], sources=[],
+    )
+    _, path = _convert(tmp_path, log, tiffs, run, [TargetSelection(selection)])
+    with h5py.File(path) as f:
+        ps = f["processing/ophys/ImageSegmentation/PlaneSegmentation1"]
+        assert ps["photostim_targets"].size == 0
+        np.testing.assert_array_equal(ps["photostim_targets_index"][()], [0])
 
 
 def test_imaging_day_selection_must_agree_with_the_roi_counts(tmp_path, log, tiffs, run):
@@ -227,7 +304,7 @@ def _notask(dark, reference=None):
 
 def test_no_task_acquisition_shares_rois_and_is_timed_by_epoch(tmp_path, log, tiffs, run, dark):
     reference = _frame_reference(40, DARK_GATED, {5: 2, 6: 1, 8: 2, 30: 1})
-    session = PhotostimSession(targets=targets(), notask=_notask(dark, reference))
+    session = PhotostimSession(targets=targets(), notask=_notask(dark, reference), accept_reference_disagreement=True)
     prepared, path = _convert(tmp_path, log, tiffs, run, [session])
     assert not validate(path=str(path))
     shift = (epoch_datetime(DARK_EPOCH) - epoch_datetime(EPOCH)).total_seconds()
@@ -251,6 +328,8 @@ def test_no_task_acquisition_shares_rois_and_is_timed_by_epoch(tmp_path, log, ti
         assert expected[0] > prepared.frame_times[-1]
         provenance = dict(zip(f["processing/photostim/provenance/key"].asstr()[()], f["processing/photostim/provenance/value"].asstr()[()]))
         assert provenance["notask.reference.target_disagreements"] == "1"  # frame 30 gets target 2 here, 1 in the reference
+        assert provenance["notask.reference.disagreement"].startswith("ACCEPTED")
+        assert provenance["notask.restarts"] == "none"
 
 
 def test_no_task_completeness_is_recorded(tmp_path, log, tiffs, run):

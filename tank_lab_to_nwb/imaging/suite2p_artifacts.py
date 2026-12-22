@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..npy import load_npy
 from .suite2p import REGISTERED_MOVIES, _plane_folders, _relative, _roots, _sources, read_plane, source_base
 
 
@@ -22,7 +23,7 @@ def artifact_inventory(root):
     for path in _sources(root):
         entry = dict(bytes=path.stat().st_size, storage="byte-exact NWB scratch archive")
         if path.suffix == ".npy":
-            value = np.load(path, allow_pickle=True)
+            value = load_npy(path)
             if value.shape == ():
                 entry["fields"] = describe(value.item())
             elif path.stem == "stat":
@@ -85,7 +86,7 @@ def verify_combined(root):
     offsets = _tile_offsets(dbs)
     canvas = (max(dy + db["Ly"] for (dy, _), db in zip(offsets, dbs)), max(dx + db["Lx"] for (_, dx), db in zip(offsets, dbs)))
     cursor = 0
-    stat = np.load(combined / "stat.npy", allow_pickle=True)
+    stat = load_npy(combined / "stat.npy")
     cells = np.load(combined / "iscell.npy")
     matrices = {key: np.load(combined / f"{key}.npy", mmap_mode="r") for key in ("F", "Fneu", "spks")}
     image_keys = ("meanImg", "meanImgE", "Vcorr", "max_proj")
@@ -113,7 +114,7 @@ def verify_combined(root):
 
     for plane, (folder, db, (dy, dx)) in enumerate(zip(folders, dbs, offsets)):
         rows, cols = db["Ly"], db["Lx"]
-        source_stat = np.load(folder / "stat.npy", allow_pickle=True)
+        source_stat = load_npy(folder / "stat.npy")
         count = len(source_stat)
         same(cells[cursor : cursor + count], np.load(folder / "iscell.npy"), "combined iscell")
         for index, roi in enumerate(source_stat):
@@ -140,12 +141,12 @@ def verify_combined(root):
     report = {"present": True, "roi_values_match": True, "rois": cursor, "zero_padding_verified": True}
     if (combined / "settings.npy").exists():
         same(
-            np.load(combined / "settings.npy", allow_pickle=True).item(),
-            np.load(folders[0] / "settings.npy", allow_pickle=True).item(),
+            load_npy(combined / "settings.npy").item(),
+            load_npy(folders[0] / "settings.npy").item(),
             "combined settings",
         )
     if (combined / "db.npy").exists():
-        actual = np.load(combined / "db.npy", allow_pickle=True).item()
+        actual = load_npy(combined / "db.npy").item()
         expected = {
             **dbs[-1],
             **tiled,
