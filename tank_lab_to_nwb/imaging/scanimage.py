@@ -176,10 +176,13 @@ def _rois(artist, where):
 
 def _common_settings(values, where):
     """The settings every page layout shares."""
-    for name in ("hScan2D.logAverageFactor", "hStackManager.framesPerSlice"):
+    n_planes = int(_number(values, "hStackManager.actualNumSlices", where))
+    single = ["hScan2D.logAverageFactor"]
+    if n_planes > 1:  # without a stack it's the length of the movie; see _requested_volumes
+        single.append("hStackManager.framesPerSlice")
+    for name in single:
         if _number(values, name, where) != 1:
             raise ScanImageError(f"{where}: {name} is {_required(values, name, where)}; only 1 is supported")
-    n_planes = int(_number(values, "hStackManager.actualNumSlices", where))
     if int(_number(values, "hStackManager.numFramesPerVolumeWithFlyback", where)) != n_planes:
         raise ScanImageError(f"{where}: flyback frames are saved in each volume, and they aren't handled yet")
     if _required(values, "hFastZ.discardFlybackFrames", where) not in ("false", "0") or _number(values, "hFastZ.numDiscardFlybackFrames", where) != 0:
@@ -188,6 +191,11 @@ def _common_settings(values, where):
     if len(zs) != n_planes:
         raise ScanImageError(f"{where}: hStackManager.zs lists {len(zs)} depths for {n_planes} planes")
     return n_planes, zs
+
+
+def _requested_volumes(values, where):
+    """Volumes the acquisition was set to take. A movie of a single slice may be set as many frames per slice instead."""
+    return _number(values, "hStackManager.numVolumes", where) * _number(values, "hStackManager.framesPerSlice", where)
 
 
 def _scanfield(roi, where):
@@ -293,7 +301,7 @@ def _layout(software, artist, where, page_shape=None):
         pixel_size_um=rois[0].pixel_size_um,
         version=_required(values, "VERSION_MAJOR", where),
         frames_per_file=_number(values, "hScan2D.logFramesPerFile", where),
-        n_volumes=_number(values, "hStackManager.numVolumes", where),
+        n_volumes=_requested_volumes(values, where),
         channels=_saved_channels(values, where),
         rois=rois,
         flyback_rows=flyback,
@@ -658,7 +666,7 @@ def _split_layout(groups, rois, values, where, first_times):
         n_planes=n_planes, zs_um=zs, frame_shape=tuple(shape),
         frame_rate=_number(values, "hRoiManager.scanFrameRate", where), frame_period=_number(values, "hRoiManager.scanFramePeriod", where), volume_rate=_number(values, "hRoiManager.scanVolumeRate", where),
         line_period=_number(values, "hRoiManager.linePeriod", where), field_of_view_um=first.size_um, pixel_size_um=first.pixel_size_um, version=_required(values, "VERSION_MAJOR", where),
-        frames_per_file=_number(values, "hScan2D.logFramesPerFile", where), n_volumes=_number(values, "hStackManager.numVolumes", where),
+        frames_per_file=_number(values, "hScan2D.logFramesPerFile", where), n_volumes=_requested_volumes(values, where),
         rois=tuple(rois.values()), flyback_rows={plane: () for plane in range(n_planes)},
     )
 
