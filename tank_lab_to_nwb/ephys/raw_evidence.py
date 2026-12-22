@@ -37,6 +37,8 @@ CHECK_SECONDS, CHECK_EVERY = 1.0, 10.0
 CHECK_UNITS = 40
 MIN_EVENTS = 20  # fewer spikes than this can't tell
 AGREES, DISAGREES = 5.0, 7.0  # standard errors of the average over a check's events: at the spike times, or elsewhere
+# A check whose average peaks this few samples away doesn't fail the probe, but isn't evidence for it: spike shapes change for a while in right sortings too.
+NEARLY = 10
 LIMITS = (
     f"Every window needs {MIN_UNITS} units or more, with {MIN_FRACTION:.0%} of them at their spike times"
     f" and spread over {MIN_SPREAD:.0f} um or more of the probe, and no short check may put the spikes elsewhere."
@@ -44,7 +46,7 @@ LIMITS = (
 METHOD = (
     f"In {len(POSITIONS)} windows of {SECONDS:.0f} s from start to end, the raw voltage at each of the window's {UNITS} largest units (with {MIN_SPIKES} spikes or more, one per channel, units that fire together counted once) is projected on the "
     f"unit's template and averaged at its spike times moved by every lag up to {LAGS} samples to each side. A unit counts if its largest average is within {AT_ZERO} samples of its spike times; by chance {(2 * AT_ZERO + 1) / (2 * LAGS + 1):.1%} do. "
-    f"The same average over the spikes of up to {CHECK_UNITS} units together is checked for {CHECK_SECONDS:.0f} s out of every {CHECK_EVERY:.0f} s of the file. A shift that lasts less than {CHECK_EVERY:.0f} s, or of {AT_ZERO} samples or less, can go unseen."
+    f"The same average over the spikes of up to {CHECK_UNITS} units together is checked for {CHECK_SECONDS:.0f} s out of every {CHECK_EVERY:.0f} s of the file. A shift that lasts less than {CHECK_EVERY:.0f} s, or of {AT_ZERO} samples or less, can go unseen; a passing one of up to {NEARLY} samples is only listed."
 )
 
 
@@ -80,8 +82,10 @@ class Check:
             return "too few spikes to tell"
         if abs(self.lag) <= AT_ZERO and self.strength >= AGREES:
             return "at the spike times"
-        if abs(self.lag) > AT_ZERO and self.best >= DISAGREES and self.best > 2 * self.strength:
+        if abs(self.lag) > NEARLY and self.best >= DISAGREES and self.best > 2 * self.strength:
             return "NOT at the spike times"
+        if AT_ZERO < abs(self.lag) <= NEARLY and self.best >= DISAGREES:
+            return f"within {NEARLY} samples of the spike times"
         return "too weak to tell"
 
 

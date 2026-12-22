@@ -16,7 +16,7 @@ from u19_alignment.ephys.pulses import pipeline_index_lag
 from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, Correction, record_corrections
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
 from .probe import add_probe_electrodes, probe_geometry, raw_channels
-from .raw_evidence import AGREES, CHECK_EVERY, DISAGREES, METHOD, check_raw_voltage
+from .raw_evidence import AGREES, CHECK_EVERY, DISAGREES, METHOD, NEARLY, check_raw_voltage
 from .sorting import read_sorting
 
 # Allen's term for the whole brain, the most these files can honestly claim; the pipeline's probe locations aren't used yet.
@@ -274,7 +274,7 @@ def _evidence_tables(e):
             ("strength", "The average at the spike times, in standard errors.", np.array([x.strength for x in c])),
             ("best_lag", "Where the average is largest, in samples after the spike times.", np.array([x.lag for x in c])),
             ("best_strength", "The average there.", np.array([x.best for x in c])),
-            ("result", f"At the spike times: {AGREES:.0f} standard errors or more there. NOT: {DISAGREES:.0f} or more elsewhere, and twice as much as there.", np.array([x.result for x in c], dtype=object)),
+            ("result", f"At the spike times: {AGREES:.0f} standard errors or more there. NOT: {DISAGREES:.0f} or more over {NEARLY} samples away, and twice as much as there.", np.array([x.result for x in c], dtype=object)),
         ])
 
 

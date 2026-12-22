@@ -193,7 +193,10 @@ The pulse before a loss is often late: by over 3 ms in half of the 692 gaps look
 other frames. A pulse a whole frame late whose successor is lost looks like that successor's own, and timing can't tell them
 apart. Both iterations are then uncertain, with a `possible_error` that covers both readings.
 
-@CALIBRATION@
+Known pulses were hidden in memory in 51 sessions. When the pulse before the loss is as late as before real gaps, 0 of
+1,312 gaps left an iteration with the wrong pulse and no flag (18 with the older rule, which allowed 1/100 and ignored what comes
+before a loss). Over 21 other kinds of loss it was 6 of 22,709, at most 2.4 in 1,000 when the loss was put beside a late pulse. The price is
+about one flagged iteration more per gap (2,229 in 50 sessions instead of 1,171).
 
 What it can't see: if the log's last iteration lost its pulse and exactly one more pulse followed the log, that pulse looks
 like the last iteration's, which is always late (10 ms to 1.7 s in 60 of 67 sessions, up to 34 s in the others). That needs two rare
@@ -268,8 +271,8 @@ Only independent units count: one per channel, units that share over half of the
 span 150 um or more of the probe. An artifact that many templates were made of is so one unit.
 
 Between the windows a one-second check every 10 s does the same for up to 40 units together, from the file's first sample to its
-last. If the spikes of any of them fit the voltage better at other samples, the probe fails: a stretch of the file is moved. Checks that
-can't tell are listed in the correction and in `raw_voltage_stretches_<probe>`; nothing shows that the spikes there are right.
+last. If the spikes of any of them fit the voltage better over 10 samples away, the probe fails: a stretch of the file is moved. Checks that
+can't tell, or that are 4 to 10 samples off (as happens for seconds in right sortings), are listed in the correction and in `raw_voltage_stretches_<probe>`; nothing shows that the spikes there are right.
 
 A probe that fails has its units left out; the session is refused if none is left. **Either way the correction is provisional**,
 because voltage and spikes that agree are evidence, not a record of which file was sorted. A sorting whose recorded length

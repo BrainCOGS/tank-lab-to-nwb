@@ -74,6 +74,15 @@ def test_samples_missing_from_the_middle_are_caught_after_them(recording):
     assert not verdict.holds
 
 
+def test_a_stretch_off_by_a_few_samples_is_listed_not_refused():
+    n = 450_000
+    samples, names, shapes = _sorting(n, per_second=7.0)
+    raw = _voltage(n, samples, names, shapes)
+    moved = np.where((samples >= 12_000) & (samples < 60_000), samples - 7, samples)
+    verdict = judge(*raw_evidence(raw, n, RATE, moved, names, shapes, np.arange(16), 16))
+    assert verdict.holds and len(verdict.silent) == 1 and "within 10 samples of the spike times" in {c.result for c in verdict.checks}
+
+
 def test_a_stretch_moved_between_the_windows_is_caught():
     """120 samples off for 16 s before the first window, as after a local repair; every window by itself is right."""
     n = 450_000
