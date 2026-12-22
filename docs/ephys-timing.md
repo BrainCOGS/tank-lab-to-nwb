@@ -170,19 +170,36 @@ within 1 ms, 90 % within 9 ms, of the median of the 15 most alike in the session
 iterations in order, by an exact least-cost match whose costs are how often pulses are early, late or lost in complete
 trials. A pulse too long or cut short marks a hold-up. Then:
 
-- Every recorded pulse keeps its measured time. Trials whose pulses all match the log aren't touched. A trial can also have the
-  right count and a gap, when it was given the next trial's first pulse; both trials are then matched again.
+- Every recorded pulse keeps its measured time. Trials whose pulses all match the log aren't touched.
+- A right count isn't enough. Every trial's pulses are checked against its logged times, its first one against the trial's own
+  pulse, and those beside a trial's end against the next trial's pulse, also when ViRMEn's clock restarted in between. A
+  trial can have a gap and the right count if it also got the next trial's first pulse, or a pulse after the end of the log.
+- Pulses after the end of the log (see [corrections](provisional-corrections.md#after-the-end-of-behavior)) and gaps are solved
+  together, and the file has a correction for each.
 - An iteration without a pulse gets its logged time plus its trial's usual delay, plus what stalls like the one after it
   add, moved only as far as needed to stay strictly between the measured pulses around it. A straight line between those
   would be off by most of a stall (340 ms after a reward).
 - A trial's first iteration gets the time of the trial's own pulse, which the same call sends. The two are about 3.5 ms
   apart, in either order, so no fixed offset does better.
 - The session is refused if a stretch lacks over 25 % of its pulses, if under 80 % of a trial's pulses are within 5 ms of
-  the log, if a trial has pulses to spare, if no whole trial gives the usual delay, or if the recording ends too early.
+  the log, if a trial other than the last has pulses to spare, if no whole trial gives the usual delay, or if the recording
+  ends too early.
 
 `ephys_iteration_edges` says of each iteration where its time comes from (`time_source`), whether another match is at least
-1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). After a stall
-that is the range seen after stalls like it. The correction in the file lists the estimated iterations. A NIDQ with one pulse per iteration is never estimated.
+1/1,000 as likely (`uncertain`), and how far off it can be (`possible_error`). After a stall
+that is the range seen after stalls like it. The correction in the file lists the estimated iterations.
+
+The pulse before a loss is often late: by over 3 ms in half of the 692 gaps looked at and by 12 to 20 ms in 8 %, against 1 in 5,000
+other frames. A pulse a whole frame late whose successor is lost looks like that successor's own, and timing can't tell them
+apart. Both iterations are then uncertain, with a `possible_error` that covers both readings.
+
+@CALIBRATION@
+
+What it can't see: if the log's last iteration lost its pulse and exactly one more pulse followed the log, that pulse looks
+like the last iteration's, which is always late (10 ms to 1.7 s in 60 of 67 sessions, up to 34 s in the others). That needs two rare
+things at once in one place, and moves one iteration.
+
+A NIDQ with one pulse per iteration gets the same checks, but is never estimated: with a pulse missing it is refused.
 
 ## Missing counter writes
 
@@ -192,7 +209,13 @@ is missing (`counter_order.fill_gaps`). Every recorded write keeps its time and 
 with the usual delay and the session's like stalls as above, and flagged (`time_source`, `possible_error`). It is on by
 default, recorded as a provisional correction, and `--no-estimate-missing-pulses` refuses such a session. The session is also
 refused if the values don't account for every logged iteration in order, if more than 62 iterations of a trial or 25 % of them are
-missing, or if the writes don't follow the log.
+missing, or if the writes don't follow the log. All six bits are compared for every session: bit 0 can look regular when two even
+iterations changed places. In 138 NIDQ sessions, none of the 120 that bit 0 calls regular had such a disagreement. One that
+does is refused, with the hint to restore the order.
+
+A 0 as the last value of a recording can be the counter's return to 0 at iteration 64, 128, ... or ViRMEn clearing the lines as it
+ends. It is iteration 64's only if the values before it lead there, and it came when that iteration was due. If the place
+fits and the time doesn't, the 0 keeps its iteration and is flagged, with a `possible_error` back to when it was due.
 
 Hiding writes of 10 complete sessions (1 to 6 a trial, beside stalls, first, last): the missing iterations were always found
 exactly and no other time moved. An estimate is 0.2 ms off in the median and 1.8 ms in 95 % of cases, before a stall 0.6 and
@@ -241,7 +264,15 @@ Some older folders name no input and no length. Then the raw voltage decides (`e
 refuses such a sorting as before). In five 20 s windows from start to end, the voltage at each of the 20 largest units is
 projected on the unit's template and averaged at its spike times, moved by every lag up to 300 samples to each side. In every
 window at least 60 % of the units, and at least 10 units, must have their largest average within 3 samples of their spike times.
-A probe that fails has its units left out; the session is refused if none is left. A sorting whose recorded length
+Only independent units count: one per channel, units that share over half of their spike times once, and together they must
+span 150 um or more of the probe. An artifact that many templates were made of is so one unit.
+
+Between the windows a one-second check every 10 s does the same for up to 40 units together, from the file's first sample to its
+last. If the spikes of any of them fit the voltage better at other samples, the probe fails: a stretch of the file is moved. Checks that
+can't tell are listed in the correction and in `raw_voltage_stretches_<probe>`; nothing shows that the spikes there are right.
+
+A probe that fails has its units left out; the session is refused if none is left. **Either way the correction is provisional**,
+because voltage and spikes that agree are evidence, not a record of which file was sorted. A sorting whose recorded length
 disagrees with the raw file is refused without looking. A cut probe with spikes past the end of its file is judged the same way.
 
 The limits come from 43 sortings of 31 sessions (Kilosort 2 to 4). Of the 42 known or believed to be right, 38 pass. Two of the others
@@ -250,7 +281,7 @@ to be of another recording, has no spikes at its times. Against 300 deliberately
 -3,000,000 samples, another session's sorting, another probe's) no window passed: the most was 45 % of the units.
 
 Because every window has to pass, a weak stretch of a right sorting also fails. A sample 0 that is wrong by 3 samples (0.1 ms) or
-less isn't noticed. The numbers are in the file: `raw_voltage_check_<probe>` in `processing/ecephys`, a row of
+less isn't noticed, nor is a stretch of under 10 s that is moved by itself. The numbers are in the file: `raw_voltage_check_<probe>` and `raw_voltage_stretches_<probe>` in `processing/ecephys`, a row of
 `provisional_corrections`, and `sample_origin_check` in `sorting_<probe>`.
 
 ## How far to trust it

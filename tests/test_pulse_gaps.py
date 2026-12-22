@@ -263,12 +263,31 @@ def test_gaps_and_pulses_after_the_log_are_solved_together(onebox, monkeypatch, 
         assert any(row["status"] != ESTIMATED and str(extra) in row["count"] for row in rows)
 
 
-def test_a_right_count_is_still_checked_for_a_shift():
-    """An extra pulse and a lost one in a middle trial: 100 pulses for 100 iterations, and 60 of them would be one off."""
+def test_a_rig_that_runs_slowly_is_not_a_shift():
+    """In trial 4 every frame takes 90 ms and every pulse is 25 to 80 ms late, but none waits until the next one is due."""
+    logged, pulses, falls, trial_pulses = recording()
+    rng = np.random.default_rng(4)
+    begin, late = logged[3][0], rng.uniform(0.025, 0.08, 100)
+    for t in range(4, 8):
+        for part in (logged, pulses, falls):
+            part[t] = part[t] + 100 * 0.09
+        trial_pulses[t] += 100 * 0.09
+    logged[3] = begin + np.arange(100) * 0.09
+    pulses[3] = logged[3] + DELAY + late
+    falls[3] = pulses[3] + 0.01
+    trial_pulses[3] = pulses[3][0] - 0.0162
+    match, missing, true = lose((logged, pulses, falls, trial_pulses), {})
+    assert missing == {} and not match.uncertain.any()
+    np.testing.assert_array_equal(match.seconds, true)
+
+
+@pytest.mark.parametrize("start, stop", [(20, 80), (20, 50), (40, 46)])
+def test_a_right_count_is_still_checked_for_a_shift(start, stop):
+    """An extra pulse and a lost one in a middle trial: 100 pulses for 100 iterations, and those between would be one off."""
     logged, pulses, falls, trial_pulses = recording()
     shifted = pulses[3].copy()
-    shifted[20:80] = pulses[3][21:81]
-    shifted[80] = pulses[3][80] + 0.004
+    shifted[start:stop] = pulses[3][start + 1 : stop + 1]
+    shifted[stop] = pulses[3][stop] + 0.004
     pulses[3] = np.sort(shifted)
     falls = [p + WIDTH for p in pulses]
     with pytest.raises(PulseGapError, match="trial 4"):
