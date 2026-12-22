@@ -8,11 +8,12 @@ import json
 from dataclasses import dataclass, field as dataclass_field, replace
 
 import numpy as np
-from ndx_tank_metadata.registry import Field
+from hdmf.validate.validator import check_type
+from ndx_tank_metadata.registry import Field, Registry
 
-from ..corrections import DERIVED, NO_DATA, Correction
+from ..corrections import NO_DATA, PROVISIONAL, Correction
 from .coerce import LossyConversionError, coerce
-from .loader import Enum, FunctionHandle, drop_never_run_trials, records
+from .loader import Enum, FunctionHandle, drop_never_run_trials, populated_slot_fields, records
 from .registry import converter_registry
 from .timebase import BLOCK_STAMP, SESSION_END, ClockAnchorError, ClockMap, datevec_to_datetime, map_clock, seconds_between
 
@@ -37,6 +38,10 @@ _PWM_HISTORIES = {TRIAL + "classHistory", TRIAL + "hitHistory"}
 
 class ConversionError(LossyConversionError):
     """A log value doesn't have the shape or form its registry entry declares."""
+
+
+class _NeedsFloat64(Exception):
+    """Restart normalization so all values of the field use the wider dtype."""
 
 
 @dataclass
@@ -71,6 +76,7 @@ class Coverage:
     structural: list = dataclass_field(default_factory=list)
     unregistered: list = dataclass_field(default_factory=list)
     clock: dict = dataclass_field(default_factory=dict)
+    widened: dict = dataclass_field(default_factory=dict)
 
     def as_dict(self):
         return {
@@ -81,6 +87,7 @@ class Coverage:
             "structural": sorted(set(self.structural)),
             "unregistered": sorted(set(self.unregistered)),
             "clock": self.clock,
+            **({"widened": self.widened} if self.widened else {}),
         }
 
 
@@ -158,9 +165,19 @@ class _Normalizer:
         raise ConversionError(f"{self.file}: {field_path}: {where}{message}")
 
     def coerce(self, values, field, row=None):
-        if self.round_float32 is not None and field.dtype == "float32" and np.asarray(values).dtype == np.float64:
-            values = self._rounded(np.asarray(values), field, row)
-        return coerce(values, field.dtype, file=self.file, field=field.path, row=row, codes=field.codes, missing=field.missing)
+        values = np.asarray(values)
+        double_to_single = field.dtype == "float32" and values.dtype == np.float64
+        if self.round_float32 is not None and double_to_single:
+            values = self._rounded(values, field, row)
+        context = dict(file=self.file, field=field.path, row=row, codes=field.codes, missing=field.missing)
+        try:
+            return coerce(values, field.dtype, **context)
+        except LossyConversionError:
+            if (self.round_float32 is not None or not double_to_single or self.registry.get(field.path) is None
+                    or (field.in_spec and not check_type(field.dtype, values.dtype))):
+                raise
+            coerce(values, "float64", **context)
+            raise _NeedsFloat64(field.path) from None
 
     def _rounded(self, values, field, row):
         """float64 values rounded to float32, counted, or a LossyConversionError where one would move past the limit."""
@@ -712,8 +729,6 @@ class _Normalizer:
         path = TRIAL + "licks"
         cells = [trial.get("licks", ABSENT) for trial in rows]
         filled = [isinstance(c, np.ndarray) and c.ndim == 2 and c.size > 0 and c.dtype.kind in "fiub" and not np.isnan(c).all() for c in cells]
-        if not any(ok and cell.shape[0] != 2 for ok, cell in zip(filled, cells)):
-            return {}
         found = {}
         previous = own_before = 0  # the previous trial's logged iterations, and how many its own array held
         for row, (trial, cell, ok) in enumerate(zip(rows, cells, filled)):
@@ -739,9 +754,48 @@ class _Normalizer:
             previous, own_before = ticks, own if ok else 0
         return {row: tuple(np.concatenate(part) for part in zip(*parts)) for row, parts in found.items()}
 
+    @staticmethod
+    def _legacy_stimulus_table(trial):
+        table = trial.get("stimulusTable")
+        return (
+            isinstance(table, np.ndarray) and table.ndim == 2 and len(table)
+            and (table.shape[1] in (4, 7) or (table.shape[1] == 8 and _is_empty(trial.get("pairNum", ABSENT))))
+        )
+
+    def _lick_layout(self, rows):
+        versions = records(self.log["version"])
+        codes = [encode_setting(version.get("code")).lower() for version in versions]
+        doorstop_codes = {"doorstop_track", "doorstop_track_bigvr", "doorstop_track_v2"}
+        if all(code in doorstop_codes for code in codes) and all(
+            str(version.get("rig", {}).get("rig", "")).lower() == "185f-rig1" for version in versions
+        ):
+            return "doorstop"
+        if not any(code in doorstop_codes for code in codes) and (
+            all("lstt" in code or code == "poisson_lineartrack_trialstructure_ef" for code in codes)
+            or any("state_ports" in row or "counter_licks" in row for row in rows)
+        ):
+            return "events"
+        return "unknown"
+
     def _trial_columns(self, trials, rows, offsets):
-        self._lick_states = self._doorstop_licks(rows)
+        layout = self._lick_layout(rows)
+        self._lick_states = self._doorstop_licks(rows) if layout == "doorstop" else {}
         special = {TRIAL + "start"}
+        path = TRIAL + "licks"
+        if layout == "unknown" and any(
+            _has_content(cell) and not (
+                isinstance(cell, np.ndarray) and cell.dtype.kind == "f" and np.isnan(cell).all()
+            )
+            for cell in (row.get("licks", ABSENT) for row in rows)
+        ):
+            special.add(path)
+            self._unregistered_settings(path, TRIAL, rows, "licks")
+            self.coverage.omitted[path] = "The logged task and rig do not identify the lick layout. Raw readings are in settings."
+        self._legacy_stimulus = any(self._legacy_stimulus_table(trial) for trial in rows)
+        if self._legacy_stimulus and any(_is_empty(trial.get("pairNum", ABSENT)) for trial in rows):
+            special.add(TRIAL + "pairNum")
+            self._unregistered_settings(TRIAL + "pairNum", TRIAL, rows, "pairNum")
+            self.coverage.omitted[TRIAL + "pairNum"] = "Some trials lack a recorded pair number. Present values are in settings."
         columns = self.table(rows, TRIAL, "trial_column", special=special | {f"{TRIAL}stimulusTable.{n}" for n in ("Hits", "NTotal", "PostProb")})
         start_field = self.registry[TRIAL + "start"]
         raw = np.array([float(trial["start"].item()) for _, _, trial in trials], dtype="float64")
@@ -766,9 +820,47 @@ class _Normalizer:
         self.coverage.written[field.path] = [field.name]
         return columns
 
+    def _linked_pair(self, trial, static, path, row, check_cycles):
+        pair = float(np.asarray(trial["pairNum"]).item())
+        numbers = [float(np.asarray(entry[0]).item()) for entry in static]
+        if numbers.count(pair) != 1:
+            self.fail(TRIAL + "pairNum", f"{pair} must identify one row in {path}", row)
+        pair_index = numbers.index(pair)
+        cycles = [trial.get(name, ABSENT) for name in ("StartCycle", "EndCycle")]
+        if check_cycles or any(value is not ABSENT for value in cycles):
+            linked = [np.asarray(value).item() for value in static[pair_index][3:5]]
+            if any(_is_empty(value) or np.asarray(value).size != 1 for value in cycles) or [
+                np.asarray(value).item() for value in cycles
+            ] != linked:
+                self.fail(path, f"pair {pair} Sa/Sb {linked} disagree with the trial's StartCycle/EndCycle", row)
+        return pair_index
+
+    def _store_legacy_stimulus_tables(self, trials):
+        path = TRIAL + "stimulusTable"
+        for row, (_, _, trial) in enumerate(trials):
+            table = trial.get("stimulusTable", ABSENT)
+            if not isinstance(table, np.ndarray) or table.ndim != 2 or table.shape[1] not in (4, 7, 8) or not len(table):
+                self.fail(path, "unsupported legacy stimulus table layout", row)
+            if not self._legacy_stimulus_table(trial):
+                probe = _is_probe_trial(trial)
+                selected = trial.get("probeTable", ABSENT) if probe else table
+                selected_path = TRIAL + "probeTable" if probe else path
+                if not isinstance(selected, np.ndarray) or selected.ndim != 2 or selected.shape[1] != 8 or not len(selected):
+                    self.fail(selected_path, "expected a nonempty eight-column pair table", row)
+                self._linked_pair(trial, selected[:, :5].tolist(), selected_path, row, probe)
+            self._add_setting(f"{self._row_key(TRIAL, row)}.stimulusTable", table,
+                              "Recorded stimulus table, retaining its original columns and rows.", path)
+        self.coverage.omitted["derived.trial.stimulus_pair"] = (
+            "A legacy four- or seven-column table or an absent pair number prevents a typed pair link. "
+            "Recorded stimulus tables are preserved in settings."
+        )
+
     def _stimulus_pairs(self, blocks, trials, trial_columns):
         """StimulusPairs rows, the running trial columns (added to trial_columns), and the stimulus_pair region column."""
         if not any("stimulusTable" in trial for _, _, trial in trials):
+            return [], None
+        if self._legacy_stimulus:
+            self._store_legacy_stimulus_tables(trials)
             return [], None
         static_names = ("PairNum", "Prob", "Side", "Sa", "Sb")
         running_names = ("Hits", "NTotal", "PostProb")
@@ -806,18 +898,7 @@ class _Normalizer:
                     self.fail(path, "its static columns changed within a block", row)
 
                 if probe == is_probe:
-                    pair = float(trial["pairNum"].item())
-                    numbers = [float(np.asarray(entry[0]).item()) for entry in static]
-                    if numbers.count(pair) != 1:
-                        self.fail(TRIAL + "pairNum", f"{pair} must identify one row in {path}", row)
-                    pair_index = numbers.index(pair)
-                    cycles = [trial.get(name, ABSENT) for name in ("StartCycle", "EndCycle")]
-                    if has_probes or any(value is not ABSENT for value in cycles):
-                        linked = [np.asarray(value).item() for value in static[pair_index][3:5]]
-                        if any(_is_empty(value) or np.asarray(value).size != 1 for value in cycles) or [
-                            np.asarray(value).item() for value in cycles
-                        ] != linked:
-                            self.fail(path, f"pair {pair} Sa/Sb {linked} disagree with the trial's StartCycle/EndCycle", row)
+                    pair_index = self._linked_pair(trial, static, path, row, has_probes)
                     region.append(first_row[key] + pair_index)
 
                 for offset, samples in enumerate(values.values(), start=5):
@@ -904,7 +985,11 @@ class _Normalizer:
                 elif name not in ("mazes", "variables", "worlds") and encode_setting(value) != encode_setting(first):
                     self.fail(f"log.version({number}).{name}", "differs from log.version(1), which the file can't represent")
                 elif name == "mazes" and encode_setting(value) != encode_setting(first):
-                    self.fail(f"log.version({number}).mazes", "differ from log.version(1), which the file can't represent")
+                    self.fail(
+                        f"log.version({number}).mazes",
+                        "differs from log.version(1); the block-to-maze version is unresolved because "
+                        "ExperimentLog.newBlock can leave versionIndex reset to 1",
+                    )
 
     def _series(self, rows, start_times):
         frame_stamps, all_stamps = [], []
@@ -1018,15 +1103,8 @@ def encode_setting(value):
     return json.dumps(_plain(value))
 
 
-def derived_num_trials(log):
-    """What `numTrials` would hold in a log saved without it, or None if the log can't show it.
-
-    ViRMEn adds 1 at each trial's end (ExperimentLog.logEnd, since 2020-11-16), so it is the number of saved trials that
-    ended, except when a session was stopped between a trial's end and logExtras: that trial was counted but not saved. Then the
-    last block runs on after its last saved trial for at least a trial's length. So the count is given only if the block
-    ends sooner than the shortest trial after it. Of 587 logs that have numTrials (2020-2026), the 5 where it is one more
-    than the saved trials all fail that test, and it equals the saved trials in all 538 that pass it.
-    """
+def _trial_count_evidence(log):
+    """Return the saved ended count and trailing block time for a provisional count."""
     blocks = [(block, records(block["trial"])) for block in records(log["block"])]
     if not blocks or not blocks[-1][1]:
         return None
@@ -1040,37 +1118,67 @@ def derived_num_trials(log):
         return None
     if not all(ended) or not np.all(np.isfinite(durations)) or not abs(left) < min(durations):
         return None
-    return len(ended)
+    return len(ended), left
+
+
+def derived_num_trials(log):
+    """A provisional count of saved ended trials when the remaining time passes the sample check."""
+    evidence = _trial_count_evidence(log)
+    return None if evidence is None else evidence[0]
 
 
 def normalize_log(log, file, registry=None, round_float32=None):
     """Normalize a decoded log. Raises LossyConversionError rather than change a value.
 
+    By default a float32 field that requires float64 is widened if allowed by its schema.
     `round_float32` is a provisional correction, off by default: the largest change, in each field's own unit, allowed when
     a float64 value of a float32 field is rounded. A larger one is still refused. What was rounded is written into the file.
 
     Trial slots ViRMEn preallocated and never ran, after a block's last trial, are left out and listed in
     coverage.dropped (see loader.ran_trials)."""
+    original_blocks = records(log["block"])
     log, never_run = drop_never_run_trials(log)
-    num_trials = derived_num_trials(log) if "numTrials" not in log else None
-    if num_trials is not None:
+    count_evidence = _trial_count_evidence(log) if "numTrials" not in log else None
+    if count_evidence is not None:
+        num_trials, left = count_evidence
         log = {**log, "numTrials": np.array([[float(num_trials)]])}
-    normalizer = _Normalizer(log, str(file), registry or converter_registry(), round_float32)
+    registry = registry or converter_registry()
+    widened = {}
+    while True:
+        try:
+            normalizer = _Normalizer(log, str(file), registry, round_float32)
+            session = normalizer.normalize()
+            break
+        except _NeedsFloat64 as need:
+            path = need.args[0]
+            widened[path] = "float64"
+            registry = Registry(replace(field, dtype="float64") if field.path == path else field for field in registry)
+    session.coverage.widened.update(widened)
     for block, (first, last) in never_run.items():
-        normalizer.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
-            f"{last - first + 1} trial slots that never ran (start NaN, no iterations, time, position or choice) after the block's last trial: "
-            "ViRMEn preallocates a block's trials. Left out, as U19's ingestion leaves trials with no choice (TowersBlock.fixLogs)."
-        )
-    session = normalizer.normalize()
-    session.corrections += [
-        Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice", NO_DATA)
-        for block, (first, last) in never_run.items()
-    ]
-    if num_trials is not None:
+        slots = records(original_blocks[block - 1]["trial"])
+        populated = 0
+        for index in range(first, last + 1):
+            fields = populated_slot_fields(slots[index - 1])
+            populated += bool(fields)
+            for field, value in fields.items():
+                path = f"log.block({block}).trial({index}).{field}"
+                normalizer._add_setting(path, value, "Recorded value in a preallocated slot without a logged trial.", path)
+        reason = "These slots have no logged start, iterations, time, position or choice."
+        if populated:
+            reason += f" Recorded values from {populated} slots are preserved in settings at their original indices."
+        else:
+            reason += " All remaining fields are empty or at their documented defaults."
+        count = f"{last - first + 1} trial slots"
+        session.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = f"{count} left out of the trials table. {reason}"
         session.corrections.append(Correction(
-            f"numTrials, which this log lacks, was set to {num_trials}, the number of its trials that ended",
+            f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out",
+            count, reason, PROVISIONAL if populated else NO_DATA,
+        ))
+    if count_evidence is not None:
+        session.corrections.append(Correction(
+            f"numTrials, which this log lacks, was set to {num_trials}",
             "1 value",
-            "ViRMEn's version of the day didn't save it. It adds 1 at each trial's end, and this log's last block ends too soon after its last trial for another one to be missing",
-            DERIVED,
+            f"There are {num_trials} saved trials that ended and {left!r} s of unaccounted time after the final saved trial. "
+            "The shortest saved duration is a sample minimum, so it cannot rule out a shorter unsaved trial.",
         ))
     return session

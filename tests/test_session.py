@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tank_lab_to_nwb.virmen.coerce import LossyConversionError
-from tank_lab_to_nwb.virmen.loader import Enum
+from tank_lab_to_nwb.virmen.loader import Enum, FunctionHandle
 from tank_lab_to_nwb.virmen.session import ConversionError, derived_num_trials, normalize_log
 from tests.synthetic_log import L, NIL, R, lr_cell, make_block, make_log, make_maze, make_trial, make_version, port_cell, ports, scalar, single
 
@@ -275,9 +275,11 @@ class TestLossless:
         with pytest.raises(LossyConversionError, match="forcedChoice"):
             _normalize(make_log([make_block(make_trial(forcedChoice=single(2)))]))
 
-    def test_double_in_a_float32_field_fails_when_inexact(self):
-        with pytest.raises(LossyConversionError, match="rewardScale"):
-            _normalize(make_log([make_block(make_trial(rewardScale=scalar(0.1)))]))
+    def test_double_in_a_float32_field_widens_when_inexact(self):
+        session = _normalize(make_log([make_block(make_trial(rewardScale=scalar(0.1)))]))
+        column = _column(session.trials, "rewardScale")
+        assert column.dtype == "float64"
+        assert column.data.tolist() == [0.1]
 
     def test_double_field_keeps_its_precision(self):
         value = 1 / 3
@@ -382,22 +384,31 @@ class TestAllEmptyRaggedColumns:
 
 
 class TestLicks:
-    def test_two_row_licks_split(self):
+    @staticmethod
+    def _events(trials):
+        log = make_log([make_block(trials)])
+        log["version"]["code"] = FunctionHandle("LSTT_Active_TrialStructure_EF")
+        return log
+
+    @pytest.mark.parametrize("code", ["LSTT_Active_TrialStructure_EF", "poisson_LinearTrack_TrialStructure_EF"])
+    def test_two_row_licks_split(self, code):
         licks = np.array([[10, 20], [1, 2]], dtype="float32")
-        session = _normalize(make_log([make_block(make_trial(licks=licks))]))
+        log = self._events(make_trial(licks=licks))
+        log["version"]["code"] = FunctionHandle(code)
+        session = _normalize(log)
         assert _column(session.trials, "licks_iteration").data.tolist() == [10, 20]
         assert _column(session.trials, "licks_value").data.dtype == np.int32
 
     def test_all_nan_two_row_array_means_no_licks(self):
         trials = [make_trial(licks=np.full((2, 1), np.nan, dtype="float32")),
                   make_trial(start=9.0, licks=np.array([[5.0], [1.0]], dtype="float32"))]
-        column = _column(_normalize(make_log([make_block(trials)])).trials, "licks_iteration")
+        column = _column(_normalize(self._events(trials)).trials, "licks_iteration")
         assert column.data.tolist() == [5] and column.index.tolist() == [0, 1]
 
     def test_partly_nan_two_row_array_fails(self):
         licks = np.array([[5.0, np.nan], [1.0, np.nan]], dtype="float32")
         with pytest.raises(ConversionError, match="licks"):
-            _normalize(make_log([make_block(make_trial(licks=licks))]))
+            _normalize(self._events(make_trial(licks=licks)))
 
     def test_doorstop_preallocated_array_is_dropped_and_reported(self):
         session = _normalize(make_log([make_block(make_trial(licks=np.full((60000, 1), np.nan, dtype="float32")))]))
@@ -408,7 +419,7 @@ class TestLicks:
         licks = np.full((60000, 1), np.nan, dtype="float32")
         licks[7] = 1.0
         with pytest.raises(ConversionError, match="licks"):
-            _normalize(make_log([make_block(make_trial(licks=licks))]))
+            _normalize(_doorstop_log([make_block(make_trial(licks=licks))]))
 
     def test_all_nan_counter_licks_leave_the_column_out_and_are_reported(self):
         session = _normalize(make_log([make_block(make_trial(counter_licks=np.full((2, 1), np.nan, dtype="float32")))]))
@@ -425,7 +436,7 @@ def _licks(*values):
 
 class TestStatePorts:
     def _session(self, *trials):
-        return _normalize(make_log([make_block([make_trial(start=1.0 + 9 * k, **trial) for k, trial in enumerate(trials)])]))
+        return _normalize(TestLicks._events([make_trial(start=1.0 + 9 * k, **trial) for k, trial in enumerate(trials)]))
 
     def test_one_bool_reading_per_lick_shares_the_licks_index(self):
         session = self._session(
@@ -560,6 +571,22 @@ class TestStimulusPairs:
                             isProbeTrial=scalar(True), probeTable=probe)
         with pytest.raises(ConversionError, match="row 0: .*Sa/Sb"):
             _normalize(make_log([make_block(trial)]))
+
+    @pytest.mark.parametrize("width,has_pair", [(4, True), (7, False), (8, False)])
+    def test_legacy_pair_table_is_kept_without_a_typed_link(self, width, has_pair):
+        trial = self._trial(1.0, 1)
+        trial["stimulusTable"] = trial["stimulusTable"][:, :width]
+        if not has_pair:
+            del trial["pairNum"]
+        session = _normalize(make_log([make_block(trial)]))
+        assert not session.stimulus_pairs
+        assert "stimulus_pair" not in _names(session.trials)
+        settings = {key: json.loads(value) for key, value, _ in session.settings if key.endswith(".stimulusTable")}
+        rows = settings["log.block(1).trial(1).stimulusTable"]
+        assert [len(row) for row in rows] == [width, width]
+        assert rows[0][2:4] == ["L", [[3.0]]]
+        assert "derived.trial.stimulus_pair" in session.coverage.omitted
+        assert ("pairNum" in _names(session.trials)) == has_pair
 
     def test_session_without_a_table_has_no_pairs(self):
         assert _normalize(make_log()).stimulus_pairs == []
@@ -710,6 +737,13 @@ class TestSettings:
         first["rig"]["squal"] = scalar(88.0)
         session = _normalize(make_log(version=[first, second]))
         assert session.rig["squal"] == 88.0
+
+    def test_changed_mazes_cannot_be_assigned_using_the_reset_version_index(self):
+        log = make_log()
+        changed = make_version(mazes=[make_maze(world=scalar(4))])
+        log["version"] = [log["version"], changed]
+        with pytest.raises(ConversionError, match=r"log.version\(2\).mazes.*versionIndex.*reset to 1"):
+            _normalize(log)
 
     def test_later_version_with_a_different_world_fails(self):
         with pytest.raises(ConversionError, match="log.version"):
@@ -875,6 +909,22 @@ class TestNeverRunTrials:
 
         assert len(saved_trials(log)) == 2
 
+    @pytest.mark.parametrize("reading", [0, 42])
+    def test_trailing_slot_reading_is_preserved_and_the_omission_is_provisional(self, reading):
+        trial = make_trial()
+        slot = _never_run(trial)
+        slot["unpublishedSensorReading"] = scalar(reading)
+        slot["timeWriteLiveStats"] = scalar(-1)
+        slot["licks"] = np.full((2, 1), np.nan)
+        session = _normalize(make_log([make_block([trial, slot])]))
+        settings = {key: value for key, value, _ in session.settings}
+        key = "log.block(1).trial(2).unpublishedSensorReading"
+        assert json.loads(settings[key]) == reading
+        assert "log.block(1).trial(2).timeWriteLiveStats" not in settings
+        assert "log.block(1).trial(2).licks" not in settings
+        assert session.corrections[-1].status == "provisional"
+        assert len(_column(session.trials, "start_time").data) == 1
+
     def test_a_slot_before_a_real_trial_is_refused(self):
         trials = [make_trial(start=1.0), make_trial(start=5.0)]
         with pytest.raises(ConversionError, match="is NaN"):
@@ -939,10 +989,34 @@ def _doorstop_trials(columns=2, lengths=((4, 7), (3, 6), (6, 8))):
     return trials, [row for part in truth for row in part]
 
 
+def _doorstop_log(blocks):
+    log = make_log(blocks)
+    log["version"]["code"] = FunctionHandle("doorstop_track")
+    log["version"]["rig"]["rig"] = "185F-Rig1"
+    return log
+
+
+def test_two_doorstop_readings_stay_two_iterations():
+    trials, _ = _doorstop_trials(columns=1, lengths=((3, 3),))
+    trials[0]["licks"][:, 0] = [1, 0]
+    session = _normalize(_doorstop_log([make_block(trials)]))
+    assert _series(session, "LickState").data.tolist() == [1, 0]
+    assert "licks_iteration" not in _names(session.trials)
+
+
+def test_licks_without_layout_evidence_stay_raw():
+    trial = make_trial(licks=np.array([[1.0], [0.0]]))
+    session = _normalize(make_log([make_block(trial)]))
+    assert "licks_iteration" not in _names(session.trials)
+    key, value, _ = next(row for row in session.settings if row[0].endswith(".licks"))
+    assert key == "log.block(1).trial(1).licks" and json.loads(value) == [[1.0], [0.0]]
+    assert "layout" in session.coverage.omitted["log.block.trial.licks"]
+
+
 @pytest.mark.parametrize("columns", [1, 2])
 def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
     trials, truth = _doorstop_trials(columns)
-    session = _normalize(make_log([make_block(trials)]))
+    session = _normalize(_doorstop_log([make_block(trials)]))
     series = _series(session, "LickState")
     block = _series(session, "position").timestamps[0]  # the first trial starts at 0 on the block's clock
     starts = [block + np.asarray(t["start"]).item() for t in trials]
@@ -954,7 +1028,7 @@ def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
 def test_doorstop_licks_after_a_restart_carry_nothing_over():
     trials, _ = _doorstop_trials()
     trials[1]["licks"] = trials[1]["licks"][1:3]  # only its own iterations, 1 and 2
-    session = _normalize(make_log([make_block(trials[:1]), make_block(trials[1:2])]))
+    session = _normalize(_doorstop_log([make_block(trials[:1]), make_block(trials[1:2])]))
     assert _series(session, "LickState").data.size == 3 + 2
 
 
@@ -969,7 +1043,7 @@ def test_doorstop_licks_that_break_the_layout_are_refused(change):
     else:
         trials[1]["licks"] = np.concatenate([licks, licks[-1:]])
     with pytest.raises(ConversionError, match="licks: row 1"):
-        _normalize(make_log([make_block(trials)]))
+        _normalize(_doorstop_log([make_block(trials)]))
 
 
 class TestNumTrialsOfALogWithoutIt:
@@ -984,10 +1058,12 @@ class TestNumTrialsOfALogWithoutIt:
         return log
 
     def test_it_is_the_number_of_trials_that_ended_and_is_noted(self):
-        session = _normalize(self._log())
+        session = _normalize(self._log(left=0.75))
         assert session.lab_meta["num_trials"] == 3
         (correction,) = session.corrections
-        assert "numTrials" in correction.what and "set to 3" in correction.what and correction.status.startswith("accepted")
+        assert "numTrials" in correction.what and "set to 3" in correction.what
+        assert correction.status == "provisional"
+        assert "3 saved trials" in correction.why and "0.75 s" in correction.why
 
     def test_a_block_that_runs_on_for_a_trials_length_may_miss_one_so_it_is_refused(self):
         with pytest.raises(ConversionError, match="numTrials"):
