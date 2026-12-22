@@ -1,5 +1,5 @@
-"""Opt-in provisional corrections: a probe cut before its damaged end, float64 values rounded to float32, and mask pixels
-outside the frame trimmed. Each is refused by default and leaves a note in the file. Synthetic data only."""
+"""Opt-in provisional corrections: a probe cut before its damaged end, pulses after the log's last iteration left out,
+float64 values rounded to float32, and mask pixels outside the frame trimmed. Each is refused by default and leaves a note in the file. Synthetic data only."""
 
 import json
 
@@ -21,7 +21,8 @@ from tank_lab_to_nwb.virmen.convert import write_and_verify
 from tank_lab_to_nwb.virmen.session import normalize_log
 from tests.synthetic_log import lr_cell, make_block, make_log, make_trial, scalar, single
 from tests.test_ephys_companions import session as laser_session  # noqa: F401
-from tests.test_ephys_convert import IMEC_RATE, named_log, session  # noqa: F401
+from tests.test_ephys_convert import IMEC_RATE, _log, named_log, session  # noqa: F401
+from tests.test_ephys_nidq_analog import rig1  # noqa: F401
 from tests.test_imaging_nwb import log, tiffs  # noqa: F401
 from tests.test_imaging_suite2p import run  # noqa: F401
 from tests.test_session import _never_run
@@ -151,6 +152,61 @@ def test_probe_cuts_from_the_command_line():
     )
     assert probe_cuts_of(arguments) == {"imec0": (1234, "samples lost")}
     assert probe_cuts_of(session_parser().parse_args(["log.mat", "raw", "out", "imec0=ks"])) is None
+
+
+# ---- a log that stops before the recording's last pulses ----
+
+
+ANALOG = dict(file="log.mat", behavior_lines=dict(source="analog"))
+
+
+def _short(schedule, trial, keep):
+    """`schedule` as a log that lost every iteration of `trial` from `keep` on."""
+    return [(start, times[:keep] if t == trial else times) for t, (start, times) in enumerate(schedule)]
+
+
+def test_pulses_after_the_log_ends_are_refused_by_default(rig1):
+    log = _log(_short(rig1["schedule"], len(rig1["schedule"]) - 1, 40))
+    with pytest.raises(SessionSyncError, match="pulse matching fails"):
+        build_session_sync(rig1["raw"], log, **ANALOG)
+
+
+def test_pulses_after_the_log_ends_are_left_out_when_asked(rig1):
+    schedule, last = rig1["schedule"], len(rig1["schedule"]) - 1
+    whole = build_session_sync(rig1["raw"], _log(schedule), **ANALOG)
+    sync = build_session_sync(rig1["raw"], _log(_short(schedule, last, 40)), drop_unlogged_pulses=True, **ANALOG)
+    assert sync.vectors == "regular"
+    expected = [t[:40] if i == last else t for i, t in enumerate(whole.iteration_seconds)]
+    assert all(np.array_equal(a, b) for a, b in zip(sync.iteration_seconds, expected, strict=True))
+    (correction,) = sync.session.corrections
+    assert correction.count == f"{schedule[last][1].size - 40} pulses"
+    assert f"trial {last + 1}" in correction.what and "40 iterations" in correction.what
+
+
+def test_only_the_last_trials_extra_pulses_are_left_out(rig1):
+    # An earlier trial that lost iterations isn't a log that stopped early.
+    with pytest.raises(SessionSyncError, match="pulse matching fails"):
+        build_session_sync(rig1["raw"], _log(_short(rig1["schedule"], 1, 40)), drop_unlogged_pulses=True, **ANALOG)
+
+
+def test_extra_pulses_inside_the_last_trial_are_still_refused(rig1):
+    # The log lost iterations 20 to 29 of the last trial, not its end.
+    schedule = list(rig1["schedule"])
+    start, times = schedule[-1]
+    schedule[-1] = (start, np.delete(times, slice(20, 30)))
+    with pytest.raises(SessionSyncError, match="pulse matching fails"):
+        build_session_sync(rig1["raw"], _log(schedule), drop_unlogged_pulses=True, **ANALOG)
+
+
+def test_no_pulse_is_left_out_of_a_complete_log(rig1):
+    sync = build_session_sync(rig1["raw"], _log(rig1["schedule"]), drop_unlogged_pulses=True, **ANALOG)
+    assert sync.session.corrections == []
+
+
+def test_unlogged_pulses_from_the_command_line():
+    arguments = ["log.mat", "raw", "out", "imec0=ks"]
+    assert session_parser().parse_args(arguments).drop_unlogged_pulses is False
+    assert session_parser().parse_args([*arguments, "--drop-unlogged-pulses"]).drop_unlogged_pulses is True
 
 
 # ---- float64 rounded to float32 ----
