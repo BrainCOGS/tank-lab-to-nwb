@@ -898,3 +898,19 @@ class TestLaserTrialType:
         trials = [make_trial(start=1.0, LaserTrialType=scalar(4))]
         with pytest.raises(LossyConversionError, match="not a known code"):
             _normalize(make_log([make_block(trials)]))
+
+
+@pytest.mark.parametrize("empty", ["", np.empty((0, 0))])
+def test_optional_empty_video_preset_is_omitted_with_note(empty):
+    log = make_log()
+    log["animal"]["behaviorVideo"] = empty
+    session = _normalize(log)
+    assert "behaviorVideo" not in session.animal
+    assert session.coverage.omitted["log.animal.behaviorVideo"] == "behaviorVideo is empty in this session."
+
+
+def test_required_empty_world_name_is_refused():
+    log = make_log()
+    log["version"]["name"] = ""
+    with pytest.raises(ConversionError, match=r"log.version.name: .*required"):
+        _normalize(log)

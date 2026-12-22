@@ -537,9 +537,9 @@ class _Normalizer:
 
     def attribute(self, field, value):
         """The typed value of an attribute, or ABSENT to leave it out."""
-        if value is ABSENT:
-            return ABSENT
-        if _is_empty(value) and (field.transform in ("empty_to_missing", "pad_pair") or (field.transform == "datevec" and not field.required)):
+        if _is_empty(value):
+            if field.required:
+                self.fail(field.path, "required attribute is missing or empty")
             return ABSENT
         if field.dtype == "isodatetime":
             return datevec_to_datetime(value)
@@ -568,6 +568,8 @@ class _Normalizer:
             if value is ABSENT and stored is not ABSENT:
                 self.coverage.omitted[field.path] = f"{field.name} is empty in this session."
             elif isinstance(value, str) and not value:
+                if field.required:
+                    self.fail(field.path, "required attribute is empty")
                 self.coverage.omitted[field.path] = f"{field.name} is empty text in this session."
             elif value is not ABSENT:
                 attributes[field.name] = value
