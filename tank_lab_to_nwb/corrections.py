@@ -38,6 +38,12 @@ class Correction:
         return f"{kind}: {self.what} ({self.count}). Why: {self.why}"
 
 
+def add_notes(nwbfile, text):
+    """Put `text` in the file's notes, before the corrections already there."""
+    # NWBFile.notes can be set only once, so later text goes in through fields.
+    nwbfile.fields["notes"] = " ".join(filter(None, [text, nwbfile.notes]))
+
+
 def record_corrections(nwbfile, corrections):
     """Add `corrections` to the file's notes and its provisional_corrections table. Nothing is added for none."""
     from hdmf.common import DynamicTable, VectorData

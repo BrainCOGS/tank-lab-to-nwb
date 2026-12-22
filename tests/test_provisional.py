@@ -15,6 +15,7 @@ from tank_lab_to_nwb.ephys.convert_session import convert, probe_cuts_of, sessio
 from tank_lab_to_nwb.ephys.session import SessionSyncError, build_session_sync
 from tank_lab_to_nwb.imaging import convert_suite2p as cli
 from tank_lab_to_nwb.imaging.convert import prepare_session
+from tank_lab_to_nwb.imaging.convert_timing import convert_timing
 from tank_lab_to_nwb.imaging.suite2p import convert_suite2p
 from tank_lab_to_nwb.imaging.suite2p_mat import load_mark_export
 from tank_lab_to_nwb.virmen.coerce import LossyConversionError
@@ -412,6 +413,25 @@ def test_float64_mask_weights_are_rounded_when_asked(tmp_path, log, tiffs, run, 
     notes, table = _notes(output)
     assert "mask weights" in notes and "e-08 of the weight itself" in notes
     assert table["status"].tolist() == ["provisional"]
+
+
+@pytest.mark.parametrize("kind", ["suite2p", "timing"])
+def test_a_correction_of_the_log_and_one_of_the_images_share_the_notes(tmp_path, log, tiffs, run, monkeypatch, kind):
+    del log["numTrials"], log["numTrialsTry"]
+    (block,) = log["block"]
+    block["duration"] = block["trial"][-1]["duration"].astype(float)
+    if kind == "suite2p":
+        _with_log(monkeypatch, log)
+        _with_float64_weights(run)
+        output = cli.convert("session.mat", run, tmp_path / "out", tiffs, round_masks=True)
+    else:
+        output = tmp_path / "times.nwb"
+        convert_timing(log, tiffs, output, file="session.mat")
+    notes, table = _notes(output)
+    assert "numTrials" in notes and ("Companion to the raw TIFF" if kind == "suite2p" else "no imaging data") in notes
+    assert ("mask weights" in notes) == (kind == "suite2p")
+    assert [status.split(":")[0].split(" ")[0] for status in table["status"]] == ["accepted", "provisional"][: len(table)]
+    assert len(table) == (2 if kind == "suite2p" else 1)
 
 
 def test_rounding_past_float32s_precision_is_refused(tmp_path, log, tiffs, run, monkeypatch):

@@ -10,7 +10,7 @@ from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
-from ..corrections import Correction, record_corrections
+from ..corrections import Correction, add_notes, record_corrections
 from ..npy import load_npy
 from ..virmen.coerce import LossyConversionError, coerce
 from .scanimage import _FILE_NAME, _SPLIT_NAME, SPLIT_SOURCE
@@ -696,7 +696,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             "The traces and registration series here hold only this acquisition's frames. ROIs, classification and summary images come from the whole run, "
             "and the archived source files are uncut."
         )
-    nwb.notes = notes
+    add_notes(nwb, notes)
     record_corrections(nwb, [*_mask_corrections(planes), *(_rounding_corrections(planes) if round_masks else [])])
     gating_means = _add_gating_trace(nwb, prepared)
     _add_scanimage_tables(nwb, prepared, _companion_rows(companion))
