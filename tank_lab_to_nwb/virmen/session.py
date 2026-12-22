@@ -11,9 +11,9 @@ import numpy as np
 from hdmf.validate.validator import check_type
 from ndx_tank_metadata.registry import Field, Registry
 
-from ..corrections import NO_DATA, Correction
+from ..corrections import NO_DATA, PROVISIONAL, Correction
 from .coerce import LossyConversionError, coerce
-from .loader import Enum, FunctionHandle, drop_never_run_trials, records
+from .loader import Enum, FunctionHandle, drop_never_run_trials, populated_slot_fields, records
 from .registry import converter_registry
 from .timebase import BLOCK_STAMP, SESSION_END, ClockAnchorError, ClockMap, datevec_to_datetime, map_clock, seconds_between
 
@@ -1135,6 +1135,7 @@ def normalize_log(log, file, registry=None, round_float32=None):
 
     Trial slots ViRMEn preallocated and never ran, after a block's last trial, are left out and listed in
     coverage.dropped (see loader.ran_trials)."""
+    original_blocks = records(log["block"])
     log, never_run = drop_never_run_trials(log)
     count_evidence = _trial_count_evidence(log) if "numTrials" not in log else None
     if count_evidence is not None:
@@ -1144,7 +1145,8 @@ def normalize_log(log, file, registry=None, round_float32=None):
     widened = {}
     while True:
         try:
-            session = _Normalizer(log, str(file), registry, round_float32).normalize()
+            normalizer = _Normalizer(log, str(file), registry, round_float32)
+            session = normalizer.normalize()
             break
         except _NeedsFloat64 as need:
             path = need.args[0]
@@ -1152,14 +1154,25 @@ def normalize_log(log, file, registry=None, round_float32=None):
             registry = Registry(replace(field, dtype="float64") if field.path == path else field for field in registry)
     session.coverage.widened.update(widened)
     for block, (first, last) in never_run.items():
-        session.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
-            f"{last - first + 1} trial slots that never ran (start NaN, no iterations, time, position or choice) after the block's last trial: "
-            "ViRMEn preallocates a block's trials. Left out, as U19's ingestion leaves trials with no choice (TowersBlock.fixLogs)."
-        )
-    session.corrections += [
-        Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice", NO_DATA)
-        for block, (first, last) in never_run.items()
-    ]
+        slots = records(original_blocks[block - 1]["trial"])
+        populated = 0
+        for index in range(first, last + 1):
+            fields = populated_slot_fields(slots[index - 1])
+            populated += bool(fields)
+            for field, value in fields.items():
+                path = f"log.block({block}).trial({index}).{field}"
+                normalizer._add_setting(path, value, "Recorded value in a preallocated slot without a logged trial.", path)
+        reason = "These slots have no logged start, iterations, time, position or choice."
+        if populated:
+            reason += f" Recorded values from {populated} slots are preserved in settings at their original indices."
+        else:
+            reason += " All remaining fields are empty or at their documented defaults."
+        count = f"{last - first + 1} trial slots"
+        session.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = f"{count} left out of the trials table. {reason}"
+        session.corrections.append(Correction(
+            f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out",
+            count, reason, PROVISIONAL if populated else NO_DATA,
+        ))
     if count_evidence is not None:
         session.corrections.append(Correction(
             f"numTrials, which this log lacks, was set to {num_trials}",

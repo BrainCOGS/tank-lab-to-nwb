@@ -109,6 +109,32 @@ def never_ran(trial):
     return all(isinstance(trial.get(name), np.ndarray) and trial[name].size == 0 for name in _EMPTY_WHEN_NEVER_RUN)
 
 
+def _empty_slot_value(value):
+    if isinstance(value, np.ndarray):
+        return value.size == 0 or (value.dtype == object and all(_empty_slot_value(cell) for cell in value.flat))
+    return value is None or (isinstance(value, (str, dict, list)) and not value)
+
+
+def populated_slot_fields(trial):
+    """Values beyond ExperimentLog's documented initial values in a preallocated slot."""
+    fields = {}
+    for name, value in trial.items():
+        if _empty_slot_value(value):
+            continue
+        array = np.asarray(value)
+        if array.dtype.kind in "fiub":
+            if array.size == 1:
+                if name in ("start", "duration") and np.isnan(array.item()):
+                    continue
+                default = {"viStart": 0, "iterations": 0, "timeWriteLiveStats": -1}.get(name)
+                if default is not None and array.item() == default:
+                    continue
+            if name in ("licks", "counter_licks") and array.shape == (2, 1) and np.isnan(array).all():
+                continue
+        fields[name] = value
+    return fields
+
+
 def ran_trials(block):
     """A block's trials without the never-run slots after its last trial that ran.
 

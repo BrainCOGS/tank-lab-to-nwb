@@ -906,6 +906,22 @@ class TestNeverRunTrials:
 
         assert len(saved_trials(log)) == 2
 
+    @pytest.mark.parametrize("reading", [0, 42])
+    def test_trailing_slot_reading_is_preserved_and_the_omission_is_provisional(self, reading):
+        trial = make_trial()
+        slot = _never_run(trial)
+        slot["unpublishedSensorReading"] = scalar(reading)
+        slot["timeWriteLiveStats"] = scalar(-1)
+        slot["licks"] = np.full((2, 1), np.nan)
+        session = _normalize(make_log([make_block([trial, slot])]))
+        settings = {key: value for key, value, _ in session.settings}
+        key = "log.block(1).trial(2).unpublishedSensorReading"
+        assert json.loads(settings[key]) == reading
+        assert "log.block(1).trial(2).timeWriteLiveStats" not in settings
+        assert "log.block(1).trial(2).licks" not in settings
+        assert session.corrections[-1].status == "provisional"
+        assert len(_column(session.trials, "start_time").data) == 1
+
     def test_a_slot_before_a_real_trial_is_refused(self):
         trials = [make_trial(start=1.0), make_trial(start=5.0)]
         with pytest.raises(ConversionError, match="is NaN"):
