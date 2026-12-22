@@ -184,6 +184,18 @@ trials. A pulse too long or cut short marks a hold-up. Then:
 1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). After a stall
 that is the range seen after stalls like it. The correction in the file lists the estimated iterations. NIDQ sessions are never estimated.
 
+## Counter values out of order
+
+On some NIDQ sessions (3 of 25 looked at) every counter value is there once per iteration, but
+some are out of order, so bit 0 changes too few times and the pipeline refuses the session. `nidaqSync2.cpp` writes each
+value from a thread of its own; when writes are held up the threads queue, by up to 0.15 s, and can write in another
+order. With `--restore-counter-order` (off by default, a provisional correction) `counter_order.restore_order` reads all six bits:
+
+- The nth change of the lines is the nth iteration. No time is moved, and trials in order get exactly the pipeline's edges.
+- The iterations of a stretch out of order are `uncertain`. `possible_error` reaches back to when they would have been written
+  had nothing waited, or to where their own value was written, whichever is further.
+- A trial with a value missing or twice is refused.
+
 ## Units only
 
 A sorting that nothing ties to a recording, such as a sorting of a clip whose place in the recording isn't recorded

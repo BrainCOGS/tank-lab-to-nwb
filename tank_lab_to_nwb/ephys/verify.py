@@ -11,9 +11,10 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from ..corrections import ESTIMATED, read_corrections
+from ..corrections import ESTIMATED, PROVISIONAL, read_corrections
 from ..virmen.verify import RoundTripError, verify_round_trip
 from . import spikeglx as sg
+from .counter_order import COUNTS
 
 
 def _strings(values):
@@ -37,6 +38,37 @@ def _check_iterations(f, sync):
         raise RoundTripError("the behavior frames' timestamps aren't the iteration times")
 
 
+def _raw_counter(stream, lines, samples):
+    """The counter's value just after `samples`, and whether a line it or the trial pulse uses changed at each, from the file's bytes."""
+    trial, bit = (int(lines[name].rsplit(" ", 1)[1]) for name in ("trial", "iteration"))
+    word = np.asarray(sg.read_channel(stream, sg.digital_channel(stream, 0))).view(np.uint16)
+    settled = (word[np.minimum(samples + int(0.0006 * stream.rate), word.size - 1)] >> bit) & (COUNTS - 1)
+    changed = (word[samples] ^ word[samples - 1]) & ((COUNTS - 1) << bit | 1 << trial) != 0
+    return settled, changed
+
+
+def _check_order(f, sync):
+    """Every iteration sits on a change of the lines, and reads its own number except where it is flagged as uncertain."""
+    table = f["processing/ecephys/ephys_iteration_edges"]
+    edge, time, error, uncertain, number, trial = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain", "iteration", "trial"))
+    uncertain = uncertain.astype(bool)
+    read, changed = _raw_counter(sync.sync_stream, sync.lines, edge)
+    if not changed.all() or not np.all(np.diff(edge) > 0):
+        raise RoundTripError("an iteration isn't at a change of the counter's lines of its own")
+    if not np.array_equal(time, (edge - 0.5) / sync.sync_stream.rate + sync.clock.shift):
+        raise RoundTripError("an iteration's time isn't its edge's")
+    if np.any((read != number % COUNTS) & ~uncertain):
+        raise RoundTripError("an iteration whose counter reads another number isn't flagged as uncertain")
+    for t in np.unique(trial[uncertain]):
+        here = uncertain & (trial == t)
+        if not np.array_equal(np.sort(read[here]), np.sort(number[here] % COUNTS)):
+            raise RoundTripError(f"trial {t}: the uncertain iterations' counter values aren't theirs in another order")
+    if not np.array_equal(error > 0, uncertain):
+        raise RoundTripError("possible_error isn't given for exactly the uncertain iterations")
+    if f"{int(uncertain.sum())} iterations" not in [row["count"] for row in read_corrections(f) if row["status"] == PROVISIONAL]:
+        raise RoundTripError("the file's corrections don't record its uncertain iterations")
+
+
 def _raw_iteration_edges(stream, lines, chunk=10_000_000):
     """The iteration line's rising edges from the file's bytes, not through SpikeInterface as session.py reads it."""
     kind, number, *bit = re.fullmatch(r"X([AD])(\d+)(?: bit (\d+))?", lines["iteration"]).groups()
@@ -57,6 +89,9 @@ def _check_estimates(f, sync):
     if sync.match is None:
         if "time_source" in table:
             raise RoundTripError("ephys_iteration_edges flags estimates, but none were made")
+        return 0
+    if sync.vectors == "restored_order":
+        _check_order(f, sync)
         return 0
     edge, time, error, uncertain = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain"))
     measured = _strings(table["time_source"][:]) == "measured pulse"

@@ -297,10 +297,10 @@ def alignment_rows(sync, prepared=()):
     n_iterations = sum(np.asarray(e).size for e in sync.edges)
     seconds = np.concatenate(sync.iteration_seconds)
     rows = [
-        ("rule", "pulse per iteration, recording clock", RULE + (" EXCEPT the iterations the recording has no pulse for, whose times are estimated: see gaps.method." if sync.match is not None else "")),
+        ("rule", "pulse per iteration, recording clock", RULE + (" EXCEPT the iterations the recording has no pulse for, whose times are estimated: see gaps.method." if sync.vectors == "estimated_gaps" else "")),
         ("probe_clock", clock.probe_clock, PROBE_CLOCK_MEANING[clock.probe_clock]),
         ("iteration_time", sync.iteration_time, ITERATION_TIME_MEANING[sync.iteration_time]),
-        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "estimated_gaps": "Every recorded pulse times its iteration, as under regular, but the OneBox lost some: those iterations have no edge and an estimated time. See the gaps.* rows, and time_source in ephys_iteration_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
+        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "estimated_gaps": "Every recorded pulse times its iteration, as under regular, but the OneBox lost some: those iterations have no edge and an estimated time. See the gaps.* rows, and time_source in ephys_iteration_edges.", "restored_order": "Every iteration takes a measured change of the counter's lines, but some of the counter's values were recorded out of order, so the pipeline's count of bit 0 fails. See the order.* rows, and uncertain in ephys_iteration_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
         ("sync.file", stream.bin_path.name, f"The {stream.kind} file whose lines carry ViRMEn's trial and iteration signals and the 1 Hz sync wave. Its first sample is t = 0."),
         *_line_rows(sync.lines),
         ("sync.rate", repr(stream.rate), f"Its calibrated rate from the meta file ({'niSampRate' if stream.kind == 'nidq' else 'obSampRate'}), which divides the indices. The DB stores it rounded to a float, which the pipeline didn't compute with."),
@@ -313,7 +313,7 @@ def alignment_rows(sync, prepared=()):
         ("iterations.with_edge", str(n_edges), "Of those, iterations whose index sits at an edge of the line."),
         ("iterations.first_time", repr(float(seconds[0])), "The first iteration's time in this file: when behavior began in the recording."),
         ("iterations.last_time", repr(float(seconds[-1])), "The last iteration's time."),
-        *_gap_rows(sync.match),
+        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match)),
         ("between_iterations", "interpolated", "A time that isn't an iteration's, such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its distance from the first or last one outside them (VirmenDataInterface's rule). Trials the pipeline didn't sync, or with a different iteration count, stop the conversion."),
     ]
     for name, sync_fit in clock.probes.items():
@@ -414,6 +414,16 @@ def sorting_rows(probe, how):
     return rows
 
 
+def _order_rows(match):
+    error = match.possible_error
+    return [
+        ("order.method", "nth change, nth iteration", "The counter's six bits show each logged iteration's value exactly once per trial, some out of order. The nth change of the lines is given to the nth iteration, so every time is measured and none is moved. ViRMEn writes each value from a thread of its own, and threads that were held up together wrote in another order."),
+        ("order.trials", ", ".join(str(t + 1) for t in match.trials), "Trials (1-based) with values out of order."),
+        ("order.uncertain", str(int(match.uncertain.sum())), "Iterations in the stretches out of order (uncertain in ephys_iteration_edges)."),
+        ("order.possible_error_ms", f"median {np.median(error[match.uncertain]) * 1e3:.1f}, largest {error.max() * 1e3:.1f}", "How far those iterations can be from their time: back to when they would have been written had no write waited, or to where their own value was written, whichever is further (possible_error in ephys_iteration_edges)."),
+    ]
+
+
 def _gap_columns(match):
     if match is None:
         return []
@@ -422,7 +432,7 @@ def _gap_columns(match):
     source[match.from_trial_pulse] = "ESTIMATED at the trial pulse"
     return [
         ("time_source", "Where time comes from: this iteration's own measured pulse, or an ESTIMATE because the recording has no pulse for it (gaps.method in ephys_sync_alignment).", source),
-        ("uncertain", "True if another match of pulses to iterations is nearly as good and gives this iteration another pulse, or none.", match.uncertain),
+        ("uncertain", "True if this iteration may belong to another pulse, or to none: another match is nearly as good, or the counter's values are out of order there.", match.uncertain),
         ("possible_error", "Seconds time could be off by, for an estimated or uncertain iteration; 0 for the others, whose pulse was measured.", match.possible_error),
     ]
 
