@@ -187,8 +187,9 @@ def read_behavior_lines(stream, lines=None):
     elif stream.kind == "nidq":
         bits = (1, 2)
     else:
-        # pulses.pipeline_lines takes the busier of bits 0 and 1 as the iteration line.
-        bits = (0, 1) if np.array_equal(trial_line, pulses.digital_line(word, 0)) else (1, 0)
+        # pulses.pipeline_lines takes the busier of bits 0 and 1 as the iteration line. Its lines can end a sample before the
+        # word does, because rate * fileTimeSecs is rounded down.
+        bits = (0, 1) if np.array_equal(trial_line, pulses.digital_line(word[: trial_line.size], 0)) else (1, 0)
     how = dict(source="digital", trial=f"XD0 bit {bits[0]}", iteration=f"XD0 bit {bits[1]}", threshold_volts=None, threshold_counts=None, chosen=why)
     return trial_line, iteration_line, word, how
 

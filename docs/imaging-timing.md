@@ -28,6 +28,8 @@ ScanImage's clock, and the iteration's logged time on the elapsed clock, `trial.
 One straight line per acquisition and ViRMEn clock run, from elapsed time to ScanImage time:
 
 1. Match every packet to a logged iteration. A packet that isn't in the log stops the conversion: it's probably the wrong log.
+   Until October 2021 ViRMEn also sent packets before its first trial, with block, trial and iteration all 0. Those are left out,
+   and their times are in `acquisition.idle_packets`. A 0/0/0 packet after the first real one still stops the conversion.
 2. Leave out each trial's first iteration. Trial setup runs between logging its time and sending its packet.
 3. Fit by least squares. Reject packets further from the median residual than max(5 x MAD, 5 ms), with MAD scaled by 1.4826, refit,
    and repeat until the kept set stops changing. This removes the one packet per trial that end-of-trial work delays by hundreds of

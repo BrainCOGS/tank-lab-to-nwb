@@ -131,6 +131,7 @@ class Acquisition:
     completeness: str = "complete"
     split_packet_changes: int = 0  # I2C packets the splitter changed, because they shared their frame's time
     gating_offsets: np.ndarray | None = None  # channel 2 pixel offset per acquisition frame
+    idle_packet_times: tuple = ()  # ScanImage seconds of the 0/0/0 packets ViRMEn sent before its first trial, left out of `packets`
 
     def plane_frames(self, plane):
         """The frame indices of one plane, in time order. A partial last volume gives planes of different lengths."""
@@ -465,6 +466,17 @@ def _packet_table(packet_rows):
     }
 
 
+def _split_idle_packets(packets):
+    """The packets from the first real one on, and the times of the 0/0/0 ones before it.
+
+    Until October 2021 ViRMEn also sent packets before its first trial had begun, with block, trial and iteration all 0.
+    They name no logged iteration. A 0/0/0 packet anywhere later is kept, so matching still refuses it.
+    """
+    real = np.flatnonzero((packets["block"] != 0) | (packets["trial"] != 0) | (packets["iteration"] != 0))
+    first = int(real[0]) if real.size else 0
+    return {name: column[first:] for name, column in packets.items()}, tuple(packets["timestamp"][:first].tolist())
+
+
 def _read_stack(paths, allow_incomplete):
     paths = _sorted_files(paths)
     files, frame_rows, packet_rows, layout, shape, dtype, epoch = [], [], [], None, None, None, None
@@ -498,10 +510,12 @@ def _read_stack(paths, allow_incomplete):
         files.append(SourceFile(path=path, n_frames=len(rows), software=software, artist=artist))
     completeness = _completeness(len(frame_rows), files[-1].name, files[-1].n_frames < layout.frames_per_file, layout, allow_incomplete)
     frames = _frame_table(frame_rows)
+    packets, idle_packet_times = _split_idle_packets(_packet_table(packet_rows))
     return Acquisition(
         files=files,
         frames=frames,
-        packets=_packet_table(packet_rows),
+        packets=packets,
+        idle_packet_times=idle_packet_times,
         epoch=epoch,
         layout=layout,
         dtype=np.dtype(dtype),
@@ -735,8 +749,9 @@ def _read_split(paths, allow_incomplete):
             timestamps=times, time_offset=lag, page_shape=tuple(group.shape),
             size_um=roi.size_um, pixel_size_um=roi.pixel_size_um, origin_um=roi.origin_um,
         ))
+    packets, idle_packet_times = _split_idle_packets(_packet_table(packet_rows))
     return Acquisition(
-        files=files, frames=frames, packets=_packet_table(packet_rows), epoch=epochs.pop(), layout=layout, dtype=np.dtype(dtypes.pop()),
+        files=files, frames=frames, packets=packets, idle_packet_times=idle_packet_times, epoch=epochs.pop(), layout=layout, dtype=np.dtype(dtypes.pop()),
         fields=tuple(fields), source=SPLIT_SOURCE, completeness=completeness, split_packet_changes=changed_packets,
     )
 
