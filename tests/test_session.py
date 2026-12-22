@@ -949,6 +949,13 @@ def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
     assert (np.diff(series.timestamps) > 0).all()
 
 
+def test_doorstop_licks_after_a_restart_carry_nothing_over():
+    trials, _ = _doorstop_trials()
+    trials[1]["licks"] = trials[1]["licks"][1:3]  # only its own iterations, 1 and 2
+    session = _normalize(make_log([make_block(trials[:1]), make_block(trials[1:2])]))
+    assert _series(session, "LickState").data.size == 3 + 2
+
+
 @pytest.mark.parametrize("change", ["number", "extra", "value"])
 def test_doorstop_licks_that_break_the_layout_are_refused(change):
     trials, _ = _doorstop_trials()

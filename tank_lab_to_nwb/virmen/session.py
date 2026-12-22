@@ -723,7 +723,9 @@ class _Normalizer:
                 if cell.shape[1] not in (1, 2) or not np.isin(state, (0, 1)).all():
                     self.fail(path, f"a {cell.shape} array holds real values, but not one lick state (0 or 1) per iteration", row)
                 numbered = cell.shape[1] == 2
-                lead = int(numbered and row > 0)
+                # The buffer is new when ViRMEn starts, so a session's first trial, or the first after a restart, carries nothing over.
+                fresh = numbered and np.array_equal(cell[:, 0], np.arange(1, own + 1))
+                lead = int(numbered and row > 0 and not fresh)
                 rest = len(cell) - lead - own  # rows left of the previous trial
                 last = previous - lead
                 leftover = np.arange(last - rest + 1, last + 1)
