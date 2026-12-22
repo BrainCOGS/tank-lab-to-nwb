@@ -123,6 +123,31 @@ def test_reconstruction_uses_rigid_sign_and_uint16_scaling():
     np.testing.assert_array_equal(reconstruct_frame((raw + 6).astype("uint16") * 2, reg, settings, 0), expected + 6)
 
 
+@pytest.mark.parametrize("shift", [2, -1, 0])
+@pytest.mark.parametrize("saved_with", ["registration", "settings"])
+def test_reconstruction_moves_the_odd_lines_as_suite2p_did(shift, saved_with):
+    from tank_lab_to_nwb.imaging.suite2p_mapping import reconstruct_frame
+
+    raw = np.arange(48, dtype="int16").reshape(6, 8)
+    before, moved = raw.copy(), raw.copy()
+    for y in (1, 3, 5):
+        for x in range(8):
+            if 0 <= x - shift < 8:
+                moved[y, x] = raw[y, x - shift]
+    reg, settings = dict(yoff=np.array([1]), xoff=np.array([-2])), dict(nonrigid=False, do_bidiphase=True)
+    (reg if saved_with == "registration" else settings)["bidiphase"] = np.int64(shift)
+    np.testing.assert_array_equal(reconstruct_frame(raw, reg, settings, 0), np.roll(moved, (-1, 2), axis=(0, 1)))
+    np.testing.assert_array_equal(raw, before)
+
+
+def test_reconstruction_refuses_a_bidiphase_of_unknown_size():
+    from tank_lab_to_nwb.imaging.suite2p_mapping import reconstruct_frame
+
+    reg = dict(yoff=np.array([0]), xoff=np.array([0]))
+    with pytest.raises(ValueError, match="how many pixels"):
+        reconstruct_frame(np.zeros((4, 4), dtype="int16"), reg, dict(nonrigid=False, do_bidiphase=True), 0)
+
+
 def test_zero_rois_keep_the_plane_and_source_arrays(tmp_path, log, tiffs, run):
     from tank_lab_to_nwb.imaging.suite2p import convert_suite2p
 

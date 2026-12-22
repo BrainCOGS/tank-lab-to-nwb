@@ -82,8 +82,8 @@ the same target-frame offsets. Each available control must have more than ten ti
 sampled evidence throughout the session, not a claim that every registered frame was pixel-checked. Neither a
 behavior/activity correlation nor a successful NWB validator proves frame identity.
 
-Current reconstruction deliberately refuses bidiphase correction, two-pass registration, unsupported pixel types, and
-nonrigid grids with only one block on an axis. Empty planes, missing files, frame-count mismatches and invalid masks
+Current reconstruction applies the bidiphase shift Suite2p saved, and deliberately refuses a shift of unsaved size,
+two-pass registration, unsupported pixel types, and nonrigid grids with only one block on an axis. Empty planes, missing files, frame-count mismatches and invalid masks
 also stop conversion. Zero-ROI planes retain an empty segmentation and their source arrays without inventing traces.
 
 ## A run over several acquisitions
