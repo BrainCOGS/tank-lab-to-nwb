@@ -177,3 +177,18 @@ def test_the_command_line_names_the_companions():
     got = companions_of_arguments(arguments)
     assert (got.laser_channel, str(got.laser_ttls), str(got.glmhmm), str(got.glmhmm_fit_input), str(got.legacy_spikebehav), str(got.legacy_sync_data)) == (3, "l.mat", "g.mat", "lg.mat", "s.mat", "d.mat")
     assert companions_of_arguments(session_parser().parse_args(["log.mat", "raw", "out", "imec0=ks"])) is None
+
+
+def test_a_rise_one_sample_off_in_laserTTLs_still_matches(tmp_path):
+    from tank_lab_to_nwb.ephys.companions import _check_laser_ttls
+
+    # Ryan's rise can be the sample before or after ours (threshold). Compared as seconds and multiplied back,
+    # an exact one-sample difference can come out a hair over 1 (a2a_192_dual_20260904 was refused so).
+    rise = next(a for a in range(100_000, 200_000) if abs((a + 1) / NI_RATE - a / NI_RATE) * NI_RATE > 1)
+    path = tmp_path / "laserTTLs.mat"
+    scipy.io.savemat(path, {"blLaserTTL": np.array([[(rise + 1) / NI_RATE], [(rise + 50_001) / NI_RATE]])})
+    key, value, _ = _check_laser_ttls(path, np.array([rise, rise + 50_000]), NI_RATE)
+    assert key == "laserTTLs.match" and value == "2 of 2 baseline rises within 1 sample (max 1.00 samples)"
+    scipy.io.savemat(path, {"blLaserTTL": np.array([[(rise + 2) / NI_RATE], [(rise + 50_000) / NI_RATE]])})
+    with pytest.raises(CompanionError, match="up to 2.0 samples"):
+        _check_laser_ttls(path, np.array([rise, rise + 50_000]), NI_RATE)
