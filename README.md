@@ -27,7 +27,8 @@ Add `--dandiset <folder>` to also name the file for DANDI under that folder (`da
 on it. A file dandi rejects is an error: it stays out of the folder, and the report beside the NWB file says why.
 
 Damaged or oddly stored data is refused. [docs/provisional-corrections.md](docs/provisional-corrections.md) lists the
-opt-in corrections (a probe cut, unlogged pulses, rounding to float32, trimming masks) and how the file records them.
+opt-in corrections (a probe cut, rounding to float32, trimming masks), what happens after behavior ends, and how the file
+records them.
 
 ## Usage
 

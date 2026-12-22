@@ -117,7 +117,7 @@ def test_a_cut_probe_drops_and_counts_later_spikes(session, named_log):
 
 
 def test_a_cut_after_the_end_of_behavior_needs_no_confirmation(session, named_log):
-    sync = build_session_sync(session["raw"], named_log)
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat")
     cut = int((sync.iteration_seconds_on_probe("imec0")[-1][-1] + 0.05) * IMEC_RATE)
     assert cut < sync.probe_streams["imec0"].n_samples
     path = convert(
