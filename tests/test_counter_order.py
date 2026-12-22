@@ -11,7 +11,8 @@ from tank_lab_to_nwb.ephys.convert_session import session_parser
 from tank_lab_to_nwb.ephys.counter_order import CounterOrderError, counter_writes, fill_gaps, restore_order
 from tank_lab_to_nwb.ephys.session import SessionSyncError, build_session_sync
 from tank_lab_to_nwb.virmen.verify import RoundTripError
-from tests.test_ephys_convert import session  # noqa: F401
+from tests.synthetic_ephys import sync_word
+from tests.test_ephys_convert import INTERCEPT, SLOPE, _log, session  # noqa: F401
 
 RATE, FRAME = 5000.0, 0.012
 # The orders seen on the rigs, as the iteration whose value each write in a row carries.
@@ -237,4 +238,84 @@ def test_the_check_catches_a_measured_flag_on_another_iterations_write(session, 
         for name in ("edge_sample", "time_source"):  # move the gap by one
             table[name][at], table[name][at + 1] = table[name][at + 1], table[name][at]
         with pytest.raises(RoundTripError, match="own number"):
+            verify._check_estimates(f, sync)
+
+
+def _last_trial(n, lost, cleared=None, late=0):
+    """One trial of n iterations without the writes in `lost` (1-based); `cleared`: seconds after the last write that the lines are cleared."""
+    logged = np.arange(n) * 0.016
+    true = 1000 + np.arange(n) * 80
+    true[-1] += late
+    keep = ~np.isin(np.arange(1, n + 1), lost)
+    values, samples = np.arange(1, n + 1)[keep] % 64, true[keep]
+    if cleared is not None:
+        values, samples = np.append(values, 0), np.append(samples, true[-1] + round(cleared * RATE))
+    return logged, true, values, samples
+
+
+def test_lines_cleared_at_shutdown_are_not_the_64th_iteration():
+    logged, true, values, samples = _last_trial(65, [64, 65], cleared=0.5)
+    match, edge = fill_gaps(values, samples, true[:1], [logged], RATE, 5.0)
+    assert np.flatnonzero(match.missing).tolist() == [63, 64] or match.uncertain[63]
+    assert match.earliest[63] <= (true[63] - 0.5) / RATE <= match.latest[63]
+    if not match.uncertain[63]:
+        assert edge[63] == -1
+
+
+def test_a_real_return_to_0_is_kept_after_a_lost_63():
+    logged, true, values, samples = _last_trial(64, [63])
+    match, edge = fill_gaps(values, samples, true[:1], [logged], RATE, 5.0)
+    assert np.flatnonzero(match.missing).tolist() == [62] and edge[63] == true[63]
+
+
+def test_a_last_0_that_could_be_either_keeps_its_edge_and_is_flagged():
+    logged, true, values, samples = _last_trial(64, [63], late=round(0.6 * RATE))  # as late as last writes often are
+    match, edge = fill_gaps(values, samples, true[:1], [logged], RATE, 5.0)
+    assert edge[63] == true[63] and match.uncertain[63] and match.possible_error[63] >= 0.5
+    logged, true, values, samples = _last_trial(64, [], late=round(0.6 * RATE))
+    match, edge = restore_order(values, samples, true[:1], [logged], RATE)
+    assert edge[63] == true[63] and match.uncertain[63]
+
+
+def test_a_swap_that_bit_0_doesnt_show_is_refused_or_restored(session, monkeypatch):  # noqa: F811
+    """Iterations 20 and 22 swapped: both even, so bit 0 looks regular."""
+    before = swap(session, 1, (19, 21))
+    with pytest.raises(SessionSyncError, match="--restore-counter-order"):
+        build_session_sync(session["raw"], session["log"], file="log.mat")
+    offset = before.edges[0].size
+    with h5py.File(converted(session, monkeypatch, restore_counter_order=True), "r+") as f:
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        np.testing.assert_array_equal(table["edge_sample"][:], np.concatenate(before.edges))
+        assert np.flatnonzero(table["uncertain"][:]).tolist() == list(range(offset + 19, offset + 22))
+        (row,) = read_corrections(f)
+        assert row["status"] == PROVISIONAL
+
+
+def test_the_check_reads_all_six_bits_of_a_regular_session(session, monkeypatch):  # noqa: F811
+    path = converted(session, monkeypatch)
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat")
+    with h5py.File(path, "r") as f:
+        assert verify._check_estimates(f, sync) == 0
+        swap(session, 1, (19, 21))  # the recording now says what the file hides
+        with pytest.raises(RoundTripError, match="reads another number"):
+            verify._check_estimates(f, sync)
+
+
+def test_the_check_catches_a_late_last_0_passed_off_as_an_iteration(session, monkeypatch):  # noqa: F811
+    """The last trial ends at iteration 64 here, and its 0 comes 0.6 s late: the counter's return to 0, or ViRMEn's end."""
+    start, times = session["schedule"][-1]
+    schedule = [*session["schedule"][:-1], (start, times[:64])]
+    word, edges = sync_word(schedule, n_samples=session["n_nidq"], slope=SLOPE, intercept=INTERCEPT, late={(4, 63): 0.6})
+    word.view(np.int16).tofile(next(session["raw"].glob("*.nidq.bin")))
+    session["log"] = _log(schedule)
+    path = converted(session, monkeypatch, restore_counter_order=True)
+    sync = build_session_sync(session["raw"], session["log"], file="log.mat", restore_counter_order=True)
+    with h5py.File(path, "r+") as f:
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        assert verify._check_estimates(f, sync) == 0
+        assert table["edge_sample"][-1] == edges[-1][-1] and table["uncertain"][-1] and table["possible_error"][-1] > 0.5
+        (row,) = read_corrections(f)
+        assert row["status"] == PROVISIONAL and row["count"] == "1 iterations"
+        table["uncertain"][-1] = False
+        with pytest.raises(RoundTripError, match="ViRMEn clearing the counter"):
             verify._check_estimates(f, sync)

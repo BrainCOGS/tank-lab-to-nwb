@@ -14,7 +14,13 @@ evidence of where a gap is, and each rise is still one iteration's. `match_pulse
 pulses to logged iterations, in order, that costs least under that description, exactly (dynamic programming), and what
 the next-best ones are.
 
-Trials that already have one pulse per logged iteration, each where the log says, are left alone.
+The held-up pulse and the loss go together: two of three pulses just before a gap are late, so a pulse a whole frame late
+whose successor is lost looks just like an on-time pulse of that successor. Both readings are then flagged.
+
+The log can also stop before the recording does. Which pulses at the end belong to no logged iteration is settled together with the
+gaps, because one lost pulse and one unlogged one leave the count right and every pulse between them one iteration off.
+
+Trials that already have one pulse per logged iteration, each where the log and the trial's own pulse say, are left alone.
 """
 
 from dataclasses import dataclass, field
@@ -36,6 +42,15 @@ ODD = 0.2  # a pulse longer or shorter than usual by more than this share had it
 HELD_COST = 3.0  # iterations lost while the pulse before was still high: 1 in 13 such pulses
 BESIDE_ODD_COST = 5.5  # iterations lost just before or after an odd pulse: 1 in 250 of them
 LOST_COST = 11.0  # iterations lost elsewhere: 1 in 80,000 pulses
+# How late (up to ms) the pulse just before a loss is on a frame, as minus the log of its density per ms, from 692 gaps.
+BEFORE_LOSS = ((1.0, 1.8), (9.0, 2.9), (15.0, 4.0), (20.0, 5.1), (30.0, 5.5), (60.0, 6.2), (np.inf, 13.0))
+# The same for the frames that follow a stall, whether or not one is lost: ViRMEn catches up over the next three.
+AFTER_STALL, STALL_FRAMES = ((1.0, 1.3), (3.0, 2.4), (6.0, 3.1), (9.0, 3.6), (12.0, 4.0), (15.0, 4.8), (20.0, 6.2)), 3
+FRAME = 0.03  # s: a shorter gap to the next logged iteration is an ordinary frame
+TAIL_COST, TAIL_PULSE_COST = 4.0, 3.0  # the log stops before the recording: 1 in 50 sessions; and each pulse it doesn't hold
+TAIL_CHOICES = 4  # how many of the last pulses may or may not be the log's
+LEAD = 0.015  # s: a trial's first pulse is never further from the trial's own (14.2 ms at most)
+FIRST_BESIDE = 0.009  # s: a first pulse further from the trial's own than this is looked at again
 # A trial's first pulse is known by the trial's own pulse, since its delay from the log varies by tens of ms: within the
 # first window in 99 % of trials, the second in all but 1 in 1,000. It also comes well before the second is due.
 FIRST_WINDOWS = ((0.006, np.log(12)), (0.009, np.log(12) + 4), (np.inf, 12.0))  # (s either side, cost)
@@ -44,7 +59,7 @@ FIRST_WINDOWS = ((0.006, np.log(12)), (0.009, np.log(12) + 4), (np.inf, 12.0))  
 FIRST_ERROR = 0.008  # s
 FIRST_AHEAD, FIRST_NOT_AHEAD_COST = 0.002, 4.0  # s: 1 in 100 first pulses are less ahead than this
 SECOND = ((-0.002, 6.0), (0.0032, 1.9), (0.006, 2.6), (0.007, 3.2), (0.008, 4.7))  # (up to s late, cost): it varies too
-MARGIN = np.log(100)  # an assignment at least 1/100 as likely as the best is still possible
+MARGIN = np.log(1000)  # an assignment at least 1/1000 as likely as the best is still possible
 MAX_MISSING_FRACTION = 0.25  # of the logged iterations of a stretch of trials
 MIN_ON_TIME_FRACTION = 0.8  # of the matched pulses of a trial with a gap
 NEIGHBOURS = 5  # whole trials on each side that give the usual delay
@@ -65,6 +80,7 @@ class PulseMatch:
     uncertain: np.ndarray  # another assignment is nearly as good and gives this iteration another pulse, or none
     from_trial_pulse: np.ndarray  # estimated at the trial's own pulse, as a trial's first iteration is
     trials: list = field(default_factory=list)  # 0-based trials that were matched here, the rest having had every pulse
+    unlogged: int = 0  # how many of the last pulses belong to no logged iteration
 
     @property
     def missing(self):
@@ -85,8 +101,10 @@ def _usual_delays(logged, pulses, first, last, runs):
     middle = np.array([np.median(times) for times in logged])
     delays = [np.full(times.size, np.nan) for times in logged]
     for run in np.unique(runs):
-        whole = np.flatnonzero((runs == run) & np.isfinite(own))
+        every = np.flatnonzero((runs == run) & np.isfinite(own))
         for trial in np.flatnonzero(runs == run):
+            # Not the last trial of the session itself: its count can be right with every pulse one iteration off.
+            whole = every[every != trial] if trial == len(logged) - 1 and every.size > 1 else every
             at = np.searchsorted(whole, trial)
             near = np.concatenate([whole[max(0, at - NEIGHBOURS) : at], whole[at : at + NEIGHBOURS + 1]])
             if near.size:
@@ -130,7 +148,7 @@ def _costs(offset, ahead, held):
 
 
 def _assign(due, held, pulses, falls, width, trial_pulse, following):
-    """The least-cost iteration of every pulse, in order, and which others are within MARGIN: (iteration, possible).
+    """The least-cost iteration of every pulse, in order, and what every pulse may be: (iteration, cost through each (pulse, missing before it), total).
 
     `held` is how long the stall after each holds up its pulse (`_held_up`), `falls` when each pulse ended, `width` how long pulses usually are, `trial_pulse` each first iteration's trial pulse (NaN for the others), and
     `following` when the iteration after these is due.
@@ -146,6 +164,10 @@ def _assign(due, held, pulses, falls, width, trial_pulse, following):
     is_first = ~np.isnan(trial_pulse)
     is_second = np.concatenate([[False], is_first[:-1]]) & ~is_first
     other = _costs(offset, ahead[iteration], held[iteration])
+    stall_free = np.isnan(held[iteration])
+    catching_up = np.convolve(np.append(0, ahead[:-1] > STALL), np.ones(STALL_FRAMES))[: ahead.size] > 0
+    usual = np.select([offset * 1e3 <= late for late, _ in AFTER_STALL], [c for _, c in AFTER_STALL], np.inf)
+    other = np.where(catching_up[iteration] & stall_free & (offset > 0), np.minimum(other, usual), other)
     second = np.select([offset < -ON_TIME] + [offset <= limit for limit, _ in SECOND], [np.inf] + [cost for _, cost in SECOND], np.inf)
     other = np.where(is_second[iteration] & np.isfinite(second), second, other)
     cost = np.where(is_first[iteration], np.where(offset < -EARLY, np.inf, first), other)
@@ -153,6 +175,9 @@ def _assign(due, held, pulses, falls, width, trial_pulse, following):
     odd = np.abs(falls - pulses - width) > ODD * width
     held = (odd & (falls - pulses > width))[:, None] & (np.append(due, following)[iteration + 1] <= falls[:, None])
     loss = np.where(held, HELD_COST, np.where((odd | np.append(odd[1:], False))[:, None], BESIDE_ODD_COST, LOST_COST))
+    # How late pulse i is says more when a loss follows it.
+    frame = ~is_first[iteration] & ~is_second[iteration] & stall_free & (ahead[iteration] <= FRAME) & (offset > 0)
+    loss = loss + np.where(frame & np.isfinite(cost), np.select([offset * 1e3 <= late for late, _ in BEFORE_LOSS], [c for _, c in BEFORE_LOSS]) - np.where(np.isfinite(cost), cost, 0), 0)
     forward, backward = np.empty_like(cost), np.empty_like(cost)
     before = np.full(n_missing + 1, LOST_COST)
     before[0] = 0.0
@@ -161,7 +186,7 @@ def _assign(due, held, pulses, falls, width, trial_pulse, following):
         fewer = np.minimum.accumulate(forward[i] + loss[i])
         before = np.minimum(forward[i], np.append(np.inf, fewer[:-1]))
     if not np.isfinite(before[-1]):
-        return None, None
+        return None, None, np.inf
     after = np.full(n_missing + 1, np.inf)
     after[-1] = 0.0
     for i in range(n - 1, -1, -1):
@@ -177,17 +202,41 @@ def _assign(due, held, pulses, falls, width, trial_pulse, following):
             if lost.min() < forward[i, j]:
                 j = int(np.argmin(lost))
         chosen[i] = i + j
-    return chosen, forward + backward <= total + MARGIN
+    return chosen, forward + backward, total
 
 
-def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
+def _solve(due, held, pulses, falls, width, trial_pulse, following, tails):
+    """`_assign` for each number of unlogged pulses at the end in `tails`, compared: (iteration of every pulse, -1 for an
+    unlogged one, which others each may be, as (pulse, iteration) pairs with -1 again), or None if nothing fits."""
+    found = []
+    for tail in tails:
+        n = pulses.size - tail
+        chosen, through, total = _assign(due, held, pulses[:n], falls[:n], width, trial_pulse, following)
+        if chosen is not None:
+            extra = (TAIL_COST if tail else 0) + TAIL_PULSE_COST * tail
+            found.append((total + extra, tail, chosen, through + extra))
+    if not found:
+        return None
+    best, tail, chosen, _ = min(found, key=lambda x: x[0])
+    pairs = []
+    for total, unlogged, _, through in found:
+        i, j = np.nonzero(through <= best + MARGIN)
+        pairs.append(np.column_stack([i, i + j]))
+        if total <= best + MARGIN:
+            last = np.arange(pulses.size - unlogged, pulses.size)
+            pairs.append(np.column_stack([last, np.full(last.size, -1)]))
+    return np.append(chosen, np.full(tail, -1)), np.unique(np.concatenate(pairs), axis=0)
+
+
+def match_pulses(logged, pulses, falls, trial_pulses, counts, end, may_end_early=False):
     """Match a session's iteration pulses to its logged iterations when some pulses are missing. All times in seconds.
 
     `logged`: per trial, each iteration's time on ViRMEn's elapsed clock (the trial's start included). `pulses`: every
     iteration pulse of the recording, sorted, and `falls` when each ended. `trial_pulses`: one per logged trial.
     `counts`: how many of `pulses` each trial has by the usual boundary rule, which puts the pulses before the first
-    trial (len(pulses) - sum(counts)) in none. `end`: when the recording stops. Raises PulseGapError when the match can't
-    be trusted.
+    trial (len(pulses) - sum(counts)) in none. `end`: when the recording stops. `may_end_early`: the log may stop before
+    the recording does, so the last pulses may belong to no logged iteration. Raises PulseGapError when the match can't be
+    trusted.
     """
     logged = [np.asarray(times, dtype="float64") for times in logged]
     pulses, falls, trial_pulses = (np.asarray(times, dtype="float64") for times in (pulses, falls, trial_pulses))
@@ -203,16 +252,22 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
     pulse, seconds = np.full(begins[-1], -1, dtype=np.int64), np.full(begins[-1], np.nan)
     earliest, latest, uncertain = seconds.copy(), seconds.copy(), np.zeros(begins[-1], dtype=bool)
 
-    # A trial can have the right count with a gap when it also got the next trial's first pulse, so its pulses are
-    # checked against the log as well.
+    # A trial can have the right count with a gap: it also got the next trial's first pulse, or pulses past the end of the
+    # log. So its pulses are checked against the log, its first one against the trial's own pulse, and the pulses beside
+    # each boundary against the next trial's, which holds across a restart of ViRMEn's clock too.
     fine = counts == sizes
-    for t in np.flatnonzero(fine & np.array([np.all(np.isfinite(d)) for d in delays])):
+    lead = np.array([pulses[a] - pulse if b > a else np.nan for a, b, pulse in zip(first, last, trial_pulses)])
+    for t in np.flatnonzero(fine):
         late = pulses[first[t] : last[t]] - logged[t] - delays[t]
-        fine[t] = late.min() >= -EARLY and abs(np.median(late)) <= EARLY
+        fine[t] = late[1:].min(initial=0) >= -EARLY and abs(np.median(late)) <= EARLY and abs(lead[t]) <= FIRST_BESIDE
     for t in range(len(logged) - 1):
-        following = logged[t + 1][0] + delays[t + 1][0]
-        if runs[t] == runs[t + 1] and counts[t] and pulses[last[t] - 1] >= following - EARLY:
+        due = trial_pulses[t + 1] - LEAD
+        if runs[t] == runs[t + 1] and np.isfinite(delays[t + 1][0]):
+            due = min(due, logged[t + 1][0] + delays[t + 1][0] - EARLY)
+        if counts[t] and pulses[last[t] - 1] >= due:
             fine[t : t + 2] = False
+    if counts[-1] and pulses[-1] - logged[-1][-1] - delays[-1][-1] > ON_TIME:
+        fine[-1] = False  # late, or one iteration off
     for t in np.flatnonzero(fine):
         at = slice(begins[t], begins[t + 1])
         pulse[at] = np.arange(first[t], last[t])
@@ -234,13 +289,14 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
         wanted = np.flatnonzero(kind & np.isnan(seconds))
         held[:, wanted] = _held_up(gap[wanted], gap[seen], late[seen])
     # Neighbouring trials that are off are matched together, since a pulse at their boundary can be on the wrong side.
-    off = np.flatnonzero(~fine)
+    off, unlogged = np.flatnonzero(~fine), 0
     for group in np.split(off, np.flatnonzero(np.diff(off) > 1) + 1) if off.size else []:
         a, b = group[0], group[-1]
         name = f"trial {a + 1}" if a == b else f"trials {a + 1} to {b + 1}"
         mine, n = np.arange(first[a], last[b]), int(sizes[a : b + 1].sum())
         n_missing = n - mine.size
-        if n_missing < 0:
+        at_end = may_end_early and b == len(logged) - 1
+        if n_missing < 0 and not at_end:
             raise PulseGapError(f"{name}: {-n_missing} more pulses than the {n} logged iterations")
         if n_missing > MAX_MISSING_FRACTION * n:
             raise PulseGapError(f"{name}: {n_missing} of {n} logged iterations have no pulse, more than {MAX_MISSING_FRACTION:.0%}")
@@ -248,18 +304,31 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
         if not np.all(np.isfinite(delay)):
             raise PulseGapError(f"{name}: no trial on the same ViRMEn clock has every pulse, so the usual delay from log to pulse isn't known")
         # The last iteration's pulse comes before the next trial's first is due. At the end of the log nothing bounds it.
-        following = logged[b + 1][0] + delays[b + 1][0] if b + 1 < len(logged) and runs[b + 1] == runs[b] else np.inf
+        following = np.inf
+        if b + 1 < len(logged):
+            following = logged[b + 1][0] + delays[b + 1][0] if runs[b + 1] == runs[b] else trial_pulses[b + 1]
         trial = np.repeat(group, sizes[a : b + 1])
         times = np.concatenate([logged[t] for t in group])
         start = np.concatenate([[True], np.diff(trial) > 0])
         trial_pulse = np.where(start, trial_pulses[trial], np.nan)
         for _ in range(3):
             due = times + delay
-            chosen, possible = _assign(due, held[0, begins[a] : begins[b + 1]], pulses[mine], falls[mine], width, trial_pulse, following)
-            if chosen is None:
+            tails = [0]
+            if at_end:
+                past = int(np.count_nonzero(pulses[mine] > due[-1] + EARLY))  # only these can be of an iteration that isn't logged
+                fewest = max(-n_missing, 0)
+                tails = sorted({tail for tail in [fewest, *range(max(fewest, past - TAIL_CHOICES), past + 1)] if fewest <= tail <= past and n_missing + tail <= MAX_MISSING_FRACTION * n})
+                if not tails:
+                    raise PulseGapError(f"{name}: {-n_missing} more pulses than the {n} logged iterations, and they don't all come after the last of them")
+            solved = _solve(due, held[0, begins[a] : begins[b + 1]], pulses[mine], falls[mine], width, trial_pulse, following, tails)
+            if solved is None:
                 raise PulseGapError(f"{name}: no assignment of the pulses to the logged iterations keeps every pulse after its iteration was logged")
+            chosen, possible = solved
+            unlogged = int(np.count_nonzero(chosen < 0))
+            used = mine[: mine.size - unlogged]
+            chosen = chosen[: used.size]
             # The trial's own pulses refine its delay.
-            late = pulses[mine] - due[chosen]
+            late = pulses[used] - due[chosen]
             moved = np.array([np.median(late[trial[chosen] == t]) if np.any(trial[chosen] == t) else 0.0 for t in group])
             if np.any(np.abs(moved) > EARLY):
                 raise PulseGapError(f"{name}: the pulses sit {np.abs(moved).max() * 1e3:.1f} ms from where the neighbouring trials' delay puts them")
@@ -281,11 +350,14 @@ def match_pulses(logged, pulses, falls, trial_pulses, counts, end):
         raise PulseGapError(f"trial {t}: its iterations' times don't increase")
     from_trial_pulse = np.zeros(begins[-1], dtype=bool)
     from_trial_pulse[begins[:-1]] = pulse[begins[:-1]] < 0
-    return PulseMatch(pulse, seconds, earliest, latest, uncertain, from_trial_pulse, [int(t) for t in off])
+    return PulseMatch(pulse, seconds, earliest, latest, uncertain, from_trial_pulse, [int(t) for t in off], unlogged)
 
 
 def _place(due, held, chosen, possible, pulses, trial_pulse, following, end):
-    """Times and bounds for one group's iterations: measured where a pulse was chosen, estimated elsewhere."""
+    """Times and bounds for one group's iterations: measured where a pulse was chosen, estimated elsewhere.
+
+    `chosen`: the iteration of every pulse, but for unlogged ones at the end. `possible`: (pulse, iteration) pairs of
+    assignments that can't be ruled out, with iteration -1 for a pulse that may belong to none."""
     n = due.size
     index = np.full(n, -1, dtype=np.int64)
     index[chosen] = np.arange(chosen.size)
@@ -319,8 +391,17 @@ def _place(due, held, chosen, possible, pulses, trial_pulse, following, end):
     earliest, latest = np.minimum(earliest, seconds), np.maximum(latest, seconds)
     # Other assignments nearly as good: every pulse an iteration could have, or none.
     uncertain = np.zeros(n, dtype=bool)
-    for i in np.flatnonzero(possible.sum(axis=1) > 1):
-        could = i + np.flatnonzero(possible[i])
+    own = np.append(chosen, np.full(pulses.size - chosen.size, -1))
+    # A pulse that comes when a missing iteration after it was due may be that one's, whatever two losses side by side cost.
+    for i, iteration in enumerate(chosen):
+        later = iteration + 1
+        while later < n and missing[later] and pulses[i] >= due[later] - EARLY:
+            possible = np.vstack([possible, [i, later]])
+            later += 1
+    for i in np.unique(possible[possible[:, 1] != own[possible[:, 0]], 0]):
+        could = possible[possible[:, 0] == i, 1]
+        could = np.unique(np.append(could, own[i]))
+        could = could[could >= 0]
         uncertain[could[0] : could[-1] + 1] = True
         np.minimum.at(earliest, could, pulses[i])
         np.maximum.at(latest, could, pulses[i])

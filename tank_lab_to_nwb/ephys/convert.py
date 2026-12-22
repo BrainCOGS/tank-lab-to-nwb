@@ -382,7 +382,7 @@ def alignment_rows(sync, prepared=()):
         ("iterations.with_edge", str(n_edges), "Of those, iterations whose index sits at an edge of the line."),
         ("iterations.first_time", repr(float(seconds[0])), "The first iteration's time in this file: when behavior began in the recording."),
         ("iterations.last_time", repr(float(seconds[-1])), "The last iteration's time."),
-        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match, stream.kind == "nidq")),
+        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match, pipeline.mode == "counter_bit0")),
         ("between_iterations", "interpolated", "A time that isn't an iteration's, such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its distance from the first or last one outside them (VirmenDataInterface's rule). Trials the pipeline didn't sync, or with a different iteration count, stop the conversion."),
     ]
     for name, sync_fit in clock.probes.items():
@@ -426,14 +426,15 @@ def alignment_rows(sync, prepared=()):
 
 GAP_METHOD = (
     "In a trial the pulse follows ViRMEn's logged time by a nearly constant delay, except that a stall after the logging holds it up. The recorded pulses are matched "
-    "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost in complete trials, a pulse of odd length being where writes were held up. "
+    "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost, a late pulse or one of odd length being where writes were held up. A trial's first pulse is matched by the trial's own pulse. "
+    "A pulse a whole frame late whose successor was lost can't be told from the successor's own pulse, so the iterations beside most gaps are flagged as uncertain. "
     "An iteration left without a pulse is timed at its logged time plus its trial's usual delay, plus how late the pulse is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours; a trial's first iteration "
     "is timed at the trial's own pulse, which the same call sends. Pulses are never moved."
 )
 
 
 COUNTER_GAP_METHOD = (
-    "The iteration counter's six bits name the iteration (its number modulo 64), so a skipped value says exactly which iteration has no write. Every recorded write times the iteration it names and is never moved. "
+    "The iteration counter's six bits name the iteration (its number modulo 64), so a skipped value says which iteration has no write, provided each value was recorded as sent. Every recorded write times the iteration it names and is never moved. "
     "An iteration without one is timed at its logged time plus its trial's usual delay, plus how late the write is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours."
 )
 
@@ -441,6 +442,12 @@ COUNTER_GAP_METHOD = (
 def _gap_rows(match, counter=False):
     if match is None:
         return []
+    if not match.missing.any():
+        return [
+            ("gaps.estimated", "0", "Every iteration has a pulse, or a write of the counter, of its own."),
+            ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations for which another reading of the recording fits nearly as well (uncertain in ephys_iteration_edges)."),
+            ("gaps.possible_error_ms", f"largest {match.possible_error.max() * 1e3:.1f}", "Possible error of those iterations' times (possible_error in ephys_iteration_edges)."),
+        ]
     if counter:
         error = match.possible_error[match.missing]
         return [
@@ -453,7 +460,7 @@ def _gap_rows(match, counter=False):
         ("gaps.method", "least-cost match to ViRMEn's logged times", GAP_METHOD),
         ("gaps.estimated", str(int(missing.sum())), "Iterations with no recorded pulse, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
         ("gaps.estimated_from_trial_pulse", str(int(match.from_trial_pulse.sum())), "Of those, a trial's first iteration, estimated at the trial's own pulse. In complete trials the two are 3.5 ms apart in the median and 7.6 ms in 99.9 %, in either order."),
-        ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/100 as likely (uncertain in ephys_iteration_edges)."),
+        ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/1000 as likely, or can't be told apart by time (uncertain in ephys_iteration_edges)."),
         ("gaps.possible_error_ms", f"median {np.median(error[missing]) * 1e3:.1f}, largest {error[missing].max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges). It is largest where ViRMEn stalled after the logging: then it is the range of the pulse's place after stalls of the same length."),
     ]
 

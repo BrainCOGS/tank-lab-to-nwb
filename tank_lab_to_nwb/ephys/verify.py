@@ -15,6 +15,7 @@ from ..corrections import ESTIMATED, PROVISIONAL, read_corrections
 from ..virmen.verify import RoundTripError, verify_round_trip
 from . import spikeglx as sg
 from .counter_order import COUNTS
+from .pulse_gaps import FRAME
 
 
 def _strings(values):
@@ -71,6 +72,35 @@ def _check_order(f, sync):
         raise RoundTripError("the file's corrections don't record its uncertain iterations")
 
 
+def _check_terminal_zero(sync, edge, uncertain):
+    """The recording's last write, if it is a 0 that times an iteration, must come when that iteration was due or be flagged.
+
+    ViRMEn clears the counter when it ends, which reads like the write of iteration 64, 128, ..."""
+    if sync.pipeline.mode != "counter_bit0" or not sync.lines["iteration"].startswith("XD") or not np.any(edge >= 0):
+        return
+    at = int(np.flatnonzero(edge >= 0)[-1])
+    first = edge.size - sync.trials[-1][1].size
+    read, _ = _raw_counter(sync.sync_stream, sync.lines, edge[[at]])
+    if at <= first or read[0] != 0:
+        return
+    here = np.flatnonzero(edge[first + 1 : at] >= 0) + 1
+    logged = sync.trials[-1][1]
+    if here.size:
+        late = edge[at] / sync.sync_stream.rate - logged[at - first] - np.median(edge[first + here] / sync.sync_stream.rate - logged[here])
+        if late > FRAME + 0.001 and not uncertain[at]:
+            raise RoundTripError(f"the last iteration with a write takes a 0 that came {late:.3f} s late, which can be ViRMEn clearing the counter, and isn't flagged")
+
+
+def _check_counter(sync, edge):
+    """Every measured iteration of a regular session reads its own number, in all six bits."""
+    if sync.vectors != "regular" or sync.pipeline.mode != "counter_bit0":
+        return
+    number = np.concatenate([np.arange(1, times.size + 1) for _, times in sync.trials])
+    word = _raw_counter(sync.sync_stream, sync.lines, edge)[0]
+    if np.any(word > 1) and np.any(word != number % COUNTS):
+        raise RoundTripError("an iteration's counter reads another number, and nothing flags it")
+
+
 def _raw_iteration_edges(stream, lines, chunk=10_000_000):
     """The iteration line's rising edges from the file's bytes, not through SpikeInterface as session.py reads it."""
     kind, number, *bit = re.fullmatch(r"X([AD])(\d+)(?: bit (\d+))?", lines["iteration"]).groups()
@@ -91,17 +121,22 @@ def _check_estimates(f, sync):
     if sync.match is None:
         if "time_source" in table:
             raise RoundTripError("ephys_iteration_edges flags estimates, but none were made")
+        if sync.vectors == "regular":
+            _check_counter(sync, table["edge_sample"][:])
+            _check_terminal_zero(sync, table["edge_sample"][:], np.zeros(table["edge_sample"].shape, dtype=bool))
         return 0
+    edge, time, error, uncertain = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain"))
+    _check_terminal_zero(sync, edge, uncertain.astype(bool))
     if sync.vectors == "restored_order":
         _check_order(f, sync)
         return 0
-    edge, time, error, uncertain = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain"))
     measured = _strings(table["time_source"][:]) == "measured pulse"
-    if sync.sync_stream.kind == "nidq":
+    counter = sync.pipeline.mode == "counter_bit0"
+    if counter:
         read, changed = _raw_counter(sync.sync_stream, sync.lines, edge[measured])
         if not changed.all() or not np.array_equal(read, table["iteration"][:][measured] % COUNTS) or np.any(edge[~measured] != -1):
             raise RoundTripError("an iteration flagged as measured isn't at a write of its own number")
-    elif not np.array_equal(edge[measured], (raw := _raw_iteration_edges(sync.sync_stream, sync.lines))[raw >= edge[measured][0]]) or np.any(edge[~measured] != -1):
+    elif not np.array_equal(edge[measured], (raw := _raw_iteration_edges(sync.sync_stream, sync.lines))[raw >= edge[measured][0]][: -sync.match.unlogged or None]) or np.any(edge[~measured] != -1):
         raise RoundTripError("the iterations flagged as measured aren't the recording's iteration pulses, one for one")
     if not np.array_equal(time[measured], (edge[measured] - 0.5) / sync.sync_stream.rate + sync.clock.shift):
         raise RoundTripError("a measured iteration's time isn't its pulse's")
@@ -110,7 +145,14 @@ def _check_estimates(f, sync):
     if np.any(error[~measured] <= 0) or np.any((error > 0) != (~measured | uncertain.astype(bool))):
         raise RoundTripError("possible_error isn't given for exactly the estimated and uncertain iterations")
     n = int(np.count_nonzero(~measured))
-    if [row["count"] for row in read_corrections(f) if row["status"] == (PROVISIONAL if sync.sync_stream.kind == "nidq" else ESTIMATED) and "are estimates, not measurements" in row["what"]] != [f"{n} iterations"]:
+    recorded = read_corrections(f)
+    if sync.match.unlogged and f"{sync.match.unlogged} pulses" not in [row["count"] for row in recorded]:
+        raise RoundTripError(f"the file's corrections don't record its {sync.match.unlogged} pulses past the end of the log")
+    if not n:
+        if f"{int(np.count_nonzero(uncertain))} iterations" not in [row["count"] for row in recorded if row["status"] == PROVISIONAL]:
+            raise RoundTripError("the file's corrections don't record its uncertain iterations")
+        return 0
+    if [row["count"] for row in recorded if row["status"] == (PROVISIONAL if counter else ESTIMATED) and "are estimates, not measurements" in row["what"]] != [f"{n} iterations"]:
         raise RoundTripError(f"the file's corrections don't record its {n} estimated iterations")
     return n
 

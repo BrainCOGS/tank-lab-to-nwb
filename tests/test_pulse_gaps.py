@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tank_lab_to_nwb.corrections import ESTIMATED, read_corrections
-from tank_lab_to_nwb.ephys import convert_session, session, verify
+from tank_lab_to_nwb.ephys import convert_session, verify
 from tank_lab_to_nwb.ephys import spikeglx as sg
 from tank_lab_to_nwb.ephys.convert_session import session_parser
 from tank_lab_to_nwb.ephys.pulse_gaps import PulseGapError, match_pulses
@@ -16,7 +16,7 @@ from tank_lab_to_nwb.virmen.verify import RoundTripError
 from tests.synthetic_ephys import write_spikeglx
 from tests.test_ephys_convert import _log
 from tests.test_ephys_nidq_analog import rig1  # noqa: F401
-from tests.test_ephys_onebox import LOW, OBX_RATE, onebox, onebox_meta  # noqa: F401
+from tests.test_ephys_onebox import HIGH, LOW, OBX_RATE, onebox, onebox_meta  # noqa: F401
 
 FRAME, DELAY, WIDTH, END = 1 / 60, 2.5, 0.0021, 100.0
 
@@ -224,9 +224,8 @@ def test_the_check_catches_an_estimate_passed_off_as_measured(onebox, monkeypatc
             verify._check_estimates(f, sync)
 
 
-def test_a_nidq_is_never_estimated(rig1, monkeypatch):  # noqa: F811
-    """A NIDQ with pulses missing is refused as before: matching isn't even tried."""
-    monkeypatch.setattr(session, "match_pulses", lambda *a: pytest.fail("a NIDQ was estimated"))
+def test_a_nidq_is_never_estimated(rig1):  # noqa: F811
+    """A NIDQ with one pulse per iteration is checked for a shift, but one with pulses missing is refused as before."""
     path = next(rig1["raw"].glob("*.nidq.bin"))
     data = np.memmap(path, dtype="<i2", mode="r+").reshape(-1, sg.open_stream(path).n_channels)
     rise = rig1["iteration_rises"][1][30]
@@ -234,3 +233,70 @@ def test_a_nidq_is_never_estimated(rig1, monkeypatch):  # noqa: F811
     data.flush()
     with pytest.raises(SessionSyncError, match="pulse matching fails"):
         build_session_sync(rig1["raw"], _log(rig1["schedule"]), file="log.mat", behavior_lines=dict(source="analog"))
+
+
+def tail(onebox, lost, extra):  # noqa: F811
+    """`blank`, plus `extra` pulses a frame apart after the log's last iteration. Returns their rises."""
+    last = onebox["iteration_rises"][-1][-1]
+    rises = last + np.round(OBX_RATE * np.arange(1, extra + 1) * 0.016).astype(int)
+    for rise in rises:
+        onebox["iteration"][rise : rise + int(0.0026 * OBX_RATE)] = HIGH
+    blank(onebox, lost)
+    return rises
+
+
+@pytest.mark.parametrize("lost, extra", [({3: [0]}, 1), ({3: [0]}, 2), ({3: [30]}, 1), ({1: [30]}, 1), ({1: [30], 3: [20, 21]}, 3)], ids=str)
+def test_gaps_and_pulses_after_the_log_are_solved_together(onebox, monkeypatch, lost, extra):  # noqa: F811
+    """A lost pulse and an unlogged one leave the count right, or nearly: a count alone would shift every iteration between them."""
+    tail(onebox, lost, extra)
+    path, _ = converted(onebox, monkeypatch)
+    rises, sizes = np.concatenate(onebox["iteration_rises"]), [r.size for r in onebox["iteration_rises"]]
+    at = np.concatenate([sum(sizes[:t]) + np.array(i) for t, i in lost.items()])
+    with h5py.File(path, "r") as f:
+        table = f["processing/ecephys/ephys_iteration_edges"]
+        edge = table["edge_sample"][:]
+        assert np.flatnonzero(edge < 0).tolist() == at.tolist()
+        kept = np.setdiff1d(np.arange(rises.size), at)
+        np.testing.assert_array_equal(edge[kept], rises[kept])
+        rows = read_corrections(f)
+        assert len(rows) == 2 and any(row["status"] == ESTIMATED and row["count"] == f"{at.size} iterations" for row in rows)
+        assert any(row["status"] != ESTIMATED and str(extra) in row["count"] for row in rows)
+
+
+def test_a_right_count_is_still_checked_for_a_shift():
+    """An extra pulse and a lost one in a middle trial: 100 pulses for 100 iterations, and 60 of them would be one off."""
+    logged, pulses, falls, trial_pulses = recording()
+    shifted = pulses[3].copy()
+    shifted[20:80] = pulses[3][21:81]
+    shifted[80] = pulses[3][80] + 0.004
+    pulses[3] = np.sort(shifted)
+    falls = [p + WIDTH for p in pulses]
+    with pytest.raises(PulseGapError, match="trial 4"):
+        match_pulses(logged, np.concatenate(pulses), np.concatenate(falls), trial_pulses, [100] * 8, END)
+
+
+def test_a_boundary_pulse_is_judged_by_the_trial_pulse_across_a_restart():
+    """Trial 3 lost its last pulse and trial 4's first came 8 ms before its trial pulse, so the split gave it to trial 3."""
+    logged, pulses, falls, trial_pulses = recording(n_trials=6)
+    origin = logged[3][0] - 0.1
+    for t in range(3, 6):
+        logged[t] = logged[t] - origin
+    pulses[3][0] = trial_pulses[3] - 0.008
+    falls[3][0] = pulses[3][0] + WIDTH
+    true = np.concatenate(pulses)
+    match = match_pulses(logged, np.delete(true, 299), np.delete(np.concatenate(falls), 299), trial_pulses, [100, 100, 100, 99, 100, 100], 30.0)
+    assert match.missing[299] or match.uncertain[[299, 300]].all()
+    assert match.seconds[300] == true[300] or match.uncertain[300]
+    assert match.earliest[299] <= true[299] <= match.latest[299]
+
+
+@pytest.mark.parametrize("late", np.arange(4, 26) / 1000)
+def test_a_late_pulse_before_a_gap_is_never_silently_given_to_the_lost_iteration(late):
+    made = recording()
+    made[1][3][40] += late
+    made[2][3][40] += late
+    made[1][3][41] = max(made[1][3][41], made[2][3][40] + 0.0005)  # it can't have come before the one it follows
+    match, missing, true = lose(made, {3: [41]})
+    assert missing == {3: [41]} or match.uncertain[341] and match.possible_error[340] > 0
+    both = [340, 341]
+    assert np.all(match.earliest[both] <= true[both] + 1e-9) and np.all(true[both] <= match.latest[both] + 1e-9)
