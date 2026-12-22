@@ -161,6 +161,26 @@ def test_digital_onebox_still_takes_the_busier_bit_as_iteration(tmp_path, monkey
     assert word is not None
 
 
+def test_the_line_names_hold_when_the_lines_end_a_sample_before_the_word(tmp_path, monkeypatch):
+    # rate * fileTimeSecs can round to just under the sample count, which leaves the last sample out of the lines.
+    monkeypatch.setenv("TANK_EPHYS_LINK_ROOT", str(tmp_path / "links"))
+    n = 3000
+    trial = np.zeros(n, dtype=np.int16)
+    trial[100:300] = 1
+    iteration = (np.arange(n) // 30 % 2).astype(np.int16)
+    path = write_spikeglx(
+        tmp_path / "run_g0",
+        "run_g0_t0.obx0.obx",
+        [np.zeros(n, np.int16), (iteration << 1) | trial, np.zeros(n, np.int16)],
+        onebox_meta(n_xa=1, n_words=1),
+    )
+    stream = sg.open_stream(path)
+    stream.meta["fileTimeSecs"] = (n - 1e-6) / stream.rate
+    got_trial, _, _, how = read_behavior_lines(stream)
+    assert got_trial.size == n - 1
+    assert (how["trial"], how["iteration"]) == ("XD0 bit 0", "XD0 bit 1")
+
+
 def test_onebox_iterations_take_their_pulses_and_map_to_the_probe(onebox):
     sync = build_session_sync(onebox["raw"], onebox["log"], file="log.mat")
     assert (sync.pipeline.regular_sync_status, sync.pipeline.mode, sync.vectors) == (1, "pulse_signal", "regular")
