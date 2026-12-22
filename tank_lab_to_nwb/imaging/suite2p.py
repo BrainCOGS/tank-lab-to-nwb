@@ -121,7 +121,9 @@ class Suite2pPlane:
     field: object
     db: dict
     split_copy: bool = False
-    meta: dict = None  # read_plane's result
+    meta: dict = None  # read_plane's result, cut to this acquisition's frames
+    start: int = 0  # this acquisition's first frame in the run's arrays, when the run also read other acquisitions
+    run_frames: int | None = None  # frames in the run's arrays, when that isn't just this acquisition's
 
     @property
     def input(self):
@@ -300,6 +302,36 @@ def _field_for(where, number, db, acquisition):
     return on_plane[0], False
 
 
+def _cut_to_acquisition(meta, acquisition, where):
+    """(meta, start, run_frames) of one plane folder, with db and registration cut to this acquisition's files.
+
+    Suite2p can read several acquisitions in one run, one after the other. The files given must be one unbroken stretch of
+    its list, and every other file must belong to another acquisition. Anything else is left as it is, for the caller to
+    refuse. The frame mapping still has to prove the frames.
+    """
+    db, given = meta["db"], [file.name for file in acquisition.files]
+    names = _tiff_basenames(db)
+    if len(names) <= len(given) or given[0] not in names:
+        return meta, 0, None
+    first = names.index(given[0])
+    last = first + len(given)
+    others = [_FILE_NAME.match(name) for name in names[:first] + names[last:]]
+    stem = _FILE_NAME.match(given[0])
+    if names[first:last] != given or stem is None or any(other is None or other["stem"] == stem["stem"] for other in others):
+        return meta, 0, None
+    counts = np.asarray(db["frames_per_file"], dtype="int64")
+    total = int(db["nframes"])
+    if counts.size != len(names) or int(counts.sum()) != total:
+        raise ValueError(f"{where}: frames_per_file adds up to {int(counts.sum())} frames in {counts.size} files, not {total} in {len(names)}")
+    start, frames = int(counts[:first].sum()), int(counts[first:last].sum())
+    reg = {
+        key: value[start : start + frames] if key in REGISTRATION_SERIES and np.shape(value)[:1] == (total,) else value
+        for key, value in meta["reg_outputs"].items()
+    }
+    db = {**db, "file_list": list(db["file_list"])[first:last], "frames_per_file": counts[first:last], "nframes": frames}
+    return {**meta, "db": db, "reg_outputs": reg}, start, total
+
+
 def match_planes(roots, acquisition):
     """Each Suite2p plane folder with the field it holds, in the acquisition's field order.
 
@@ -309,7 +341,8 @@ def match_planes(roots, acquisition):
     found = []
     for root in _roots(roots):
         folders = _plane_folders(root)
-        metas = {number: read_plane(folder) for number, folder in folders.items()}
+        cuts = {number: _cut_to_acquisition(read_plane(folder), acquisition, folder) for number, folder in folders.items()}
+        metas = {number: cut[0] for number, cut in cuts.items()}
         dbs = {number: meta["db"] for number, meta in metas.items()}
         first = next(iter(dbs.values()))
         expected = int(first.get("nplanes", 1)) * int(first.get("nrois") or 1)
@@ -317,7 +350,7 @@ def match_planes(roots, acquisition):
             raise ValueError(f"{root}: Suite2p plane folders {sorted(folders)} differ from the {expected} its db describes")
         for number, folder in folders.items():
             field, split_copy = _field_for(f"Suite2p plane {number} in {root}", number, dbs[number], acquisition)
-            found.append(Suite2pPlane(folder=folder, field=field, db=dbs[number], split_copy=split_copy, meta=metas[number]))
+            found.append(Suite2pPlane(folder=folder, field=field, db=dbs[number], split_copy=split_copy, meta=metas[number], start=cuts[number][1], run_frames=cuts[number][2]))
     by_field = {}
     for plane in found:
         if plane.field.label in by_field:
@@ -378,6 +411,11 @@ def load_suite2p(roots, prepared):
         if not np.array_equal(db["frames_per_file"], counts):
             raise ValueError(f"{where}: frames_per_file differs from TIFF pages")
         nroi = len(data["stat"])
+        if source.run_frames is not None:
+            for key in ("F", "Fneu", "spks"):
+                if data[key].shape != (nroi, source.run_frames):
+                    raise ValueError(f"{where}: {key} ROI/frame dimensions differ")
+                data[key] = data[key][:, source.start : source.start + nframes]
         for key in ("F", "Fneu", "spks"):
             if data[key].shape != (nroi, nframes):
                 raise ValueError(f"{where}: {key} ROI/frame dimensions differ")
@@ -594,6 +632,15 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             "registration shifts and ROI filtering. The export supplies F and Fneu. Cell classifications, "
             "deconvolved activity and the registered movie are unavailable. The MATLAB source is archived byte-for-byte. "
             "TIFF file order and per-file counts were checked against ops; pixel-level frame identity was not tested."
+        )
+    elsewhere = max((data["source"].run_frames or 0) - data["source"].field.frame_indices.size for data in planes) if not is_mat else 0
+    if elsewhere > 0:
+        read = _tiff_basenames(read_plane(planes[0]["source"].folder)["db"])
+        others = [name for name in read if name not in {file.name for file in prepared.acquisition.files}]
+        notes += (
+            f" The Suite2p run also read {len(others)} TIFFs of other acquisitions ({', '.join(others[:3])}{', ...' if len(others) > 3 else ''}). "
+            "The traces and registration series here hold only this acquisition's frames. ROIs, classification and summary images come from the whole run, "
+            "and the archived source files are uncut."
         )
     nwb.notes = notes
     gating_means = _add_gating_trace(nwb, prepared)
@@ -902,7 +949,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
                 meta = mat_planes[plane_index]
                 stat, cells = meta["stat"], None
             else:
-                meta = read_plane(folder)
+                meta = plane.meta
                 stat = np.load(folder / "stat.npy", allow_pickle=True)
                 cells = np.load(folder / "iscell.npy")
             segmentation = ophys[f"ImageSegmentation/PlaneSegmentation{suffix}"]
@@ -932,7 +979,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
             for name, key in TRACE_SERIES:
                 if is_mat and key not in meta:
                     continue
-                source = meta[key] if is_mat else np.load(folder / f"{key}.npy", mmap_mode="r")
+                source = meta[key] if is_mat else np.load(folder / f"{key}.npy", mmap_mode="r")[:, plane.start : plane.start + at.size]
                 if len(stat):
                     series = ophys[f"{name}/{field.label}"]
                     if series["data"].dtype != np.float32:
