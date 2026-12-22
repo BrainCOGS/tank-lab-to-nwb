@@ -42,8 +42,8 @@ def _gating(gated):
     return pixels
 
 
-def _software(plan):
-    return software(**{
+def _software(plan, **extra):
+    return software(**extra, **{
         "SI.hChannels.channelSave": "[1 2]",
         "SI.hPhotostim.sequenceSelectedStimuli": "[" + " ".join(map(str, plan)) + "]",
         "SI.hPhotostim.stimulusMode": "'sequence'",
@@ -251,6 +251,23 @@ def test_no_task_acquisition_shares_rois_and_is_timed_by_epoch(tmp_path, log, ti
         assert expected[0] > prepared.frame_times[-1]
         provenance = dict(zip(f["processing/photostim/provenance/key"].asstr()[()], f["processing/photostim/provenance/value"].asstr()[()]))
         assert provenance["notask.reference.target_disagreements"] == "1"  # frame 30 gets target 2 here, 1 in the reference
+
+
+def test_no_task_completeness_is_recorded(tmp_path, log, tiffs, run):
+    folder = tmp_path / "stopped"
+    folder.mkdir()
+    # Two full 20-frame files of a 50000-volume request: stopped on a file boundary, or later files missing.
+    text = _software(DARK_PLAN, **{"SI.hScan2D.logFramesPerFile": "20"})
+    paths = write_acquisition(folder, 40, frames_per_file=20, stem="mouse_dark_00001", gating_pixels=_gating(DARK_GATED), software_text=text, artist_text=_artist(), epoch=DARK_EPOCH)
+    dark = read_acquisition(paths, allow_incomplete=True)
+    assert dark.completeness.startswith("not confirmed")
+    prepared, path = _convert(tmp_path, log, tiffs, run, [PhotostimSession(notask=_notask(dark))])
+    assert not validate(path=str(path))
+    with h5py.File(path) as f:
+        completeness = list(f["intervals/imaging_acquisitions/completeness"].asstr()[()])
+        assert completeness == [prepared.acquisition.completeness, dark.completeness]
+        provenance = dict(zip(f["processing/photostim/provenance/key"].asstr()[()], f["processing/photostim/provenance/value"].asstr()[()]))
+        assert provenance["notask.completeness"] == dark.completeness
 
 
 def test_no_task_traces_must_cover_its_frames(tmp_path, log, tiffs, run, dark):

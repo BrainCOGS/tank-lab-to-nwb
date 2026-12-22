@@ -563,6 +563,7 @@ class PhotostimSession:
             "first_file": np.array([prepared.acquisition.files[0].name, dark.files[0].name], dtype=object),
             "n_frames": np.array([prepared.frame_times.size, times.size], dtype="int64"),
             "epoch": np.array([prepared.acquisition.epoch, dark.epoch], dtype=object),
+            "completeness": np.array([prepared.acquisition.completeness, dark.completeness], dtype=object),
             "timing": np.array(["fitted to the behavior's I2C packets (processing/ophys/scanimage_alignment)", f"epoch difference to the task acquisition ({shift:.3f} s) plus its frame timestamps, mapped by the task's clock fit; the epochs are read to 1 ms on the acquisition PC's clock"], dtype=object),
         }
         nwb.add_time_intervals(_columns_table("imaging_acquisitions", "The ScanImage acquisitions in this file: the task one, with behavior, and the no-task one recorded after it with the same field of view and Suite2p ROIs.", [
@@ -572,10 +573,15 @@ class PhotostimSession:
             ("first_file", "The acquisition's first TIFF.", acquisitions["first_file"]),
             ("n_frames", "Frames, all planes.", acquisitions["n_frames"]),
             ("epoch", "ScanImage's epoch header value: the acquisition PC's wall clock at the acquisition's start.", acquisitions["epoch"]),
+            ("completeness", "Whether the TIFFs given are the whole acquisition, as far as they can show.", acquisitions["completeness"]),
             ("timing", "How the frames were put on this file's clock.", acquisitions["timing"]),
         ], cls=TimeIntervals))
         self._written["intervals/imaging_acquisitions"] = acquisitions
-        return [("notask.epoch_shift_s", f"{shift:.6f}", "No-task epoch minus task epoch, seconds, added to the no-task frame timestamps before the task's clock fit."), *part.provenance("notask", notask.reference)]
+        return [
+            ("notask.epoch_shift_s", f"{shift:.6f}", "No-task epoch minus task epoch, seconds, added to the no-task frame timestamps before the task's clock fit."),
+            ("notask.completeness", dark.completeness, "Whether the no-task TIFFs are the whole acquisition, as far as they can show."),
+            *part.provenance("notask", notask.reference),
+        ]
 
     # -- checking --------------------------------------------------------------------------------------------------
     def verify(self, file, prepared):
