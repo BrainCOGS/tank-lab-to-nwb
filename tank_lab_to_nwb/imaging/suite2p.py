@@ -10,9 +10,9 @@ from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
-from ..corrections import Correction, record_corrections
+from ..corrections import Correction, add_notes, record_corrections
 from ..npy import load_npy
-from ..virmen.coerce import coerce
+from ..virmen.coerce import LossyConversionError, coerce
 from .scanimage import _FILE_NAME, _SPLIT_NAME, SPLIT_SOURCE
 
 
@@ -24,6 +24,7 @@ SUMMARY_IMAGES = ("meanImg", "meanImgE", "max_proj", "Vcorr", "refImg", "meanImg
 PRE_1_0_REQUIRED = ("filelist", "nframes", "Ly", "Lx", "nplanes", "iplane", "frames_per_file", "xoff", "yoff")
 # Pre-1.0 ops arrays larger than this, other than registration series and images, stay only in the archived ops.npy.
 SETTINGS_ARRAY_LIMIT = 1000
+FLOAT32_RELATIVE_ERROR = 2.0**-24  # half a unit in the last place: the most rounding to float32 can move a number, as a part of itself
 
 
 def _npy(folder, name):
@@ -371,29 +372,47 @@ def _read_files(acquisition, plane):
     return list(range(len(acquisition.files)))
 
 
-def _validate_roi_masks(stat, db, folder, where):
+def round_weights(weights, folder):
+    """Mask weights as the float32 NWB's pixel masks hold, and the largest relative error, or LossyConversionError past float32's precision."""
+    weights = np.asarray(weights)
+    if weights.dtype != np.float64:
+        return coerce(weights, "float32", file=folder, field="lam"), 0.0
+    with np.errstate(over="ignore", under="ignore"):
+        rounded = weights.astype("float32")
+    error = np.abs(rounded.astype("float64") - weights)
+    worst = float((error[weights != 0] / np.abs(weights[weights != 0])).max(initial=0.0)) if np.all(np.isfinite(weights)) else float("inf")
+    if not worst <= FLOAT32_RELATIVE_ERROR:
+        raise LossyConversionError(f"{folder}: lam: rounding to float32 moves a weight by {worst!r} of itself, over float32's own precision of {FLOAT32_RELATIVE_ERROR!r}")
+    return rounded, worst
+
+
+def _validate_roi_masks(stat, db, folder, where, round_masks=False):
     for roi in stat:
         x = coerce(roi["xpix"], "int32", file=folder, field="xpix")
         y = coerce(roi["ypix"], "int32", file=folder, field="ypix")
-        coerce(roi["lam"], "float32", file=folder, field="lam")
+        round_weights(roi["lam"], folder) if round_masks else coerce(roi["lam"], "float32", file=folder, field="lam")
         if not len(x) or x.shape != y.shape or x.shape != np.shape(roi["lam"]):
             raise ValueError(f"{where}: empty or inconsistent ROI pixels")
         if np.any((x < 0) | (x >= db["Lx"]) | (y < 0) | (y >= db["Ly"])) or not np.all(np.isfinite(roi["lam"])):
             raise ValueError(f"{where}: invalid ROI pixels/weights")
 
 
-def load_suite2p(roots, prepared, trim_masks=False):
+def load_suite2p(roots, prepared, trim_masks=False, round_masks=False):
     """Validate counts and geometry against TIFF headers; never use combined's padded traces.
 
     Returns one dict per field, in field order, holding its Suite2p arrays and `source`, its Suite2pPlane.
     NumPy object files must come from a trusted run: loading them executes pickle.
-    `trim_masks` is load_mark_export's, a provisional correction for a suite2pout.mat only.
+    `trim_masks` is load_mark_export's, a provisional correction for a suite2pout.mat only. `round_masks`, another one,
+    lets a Suite2p folder through whose mask weights are float64: they are written as float32 (see round_weights).
     """
     acquisition = prepared.acquisition
     roots = resolve_suite2p_source(roots, [file.path for file in acquisition.files])
     mat = _mat_source(roots)
     if mat is not None:
         from .suite2p_mat import load_mark_export
+
+        if round_masks:
+            raise ValueError(f"{roots}: round_masks applies only to a Suite2p folder, not to a suite2pout.mat")
 
         return load_mark_export(mat, acquisition, trim_masks=trim_masks)
     if trim_masks:
@@ -433,7 +452,7 @@ def load_suite2p(roots, prepared, trim_masks=False):
         for key in REGISTRATION_SERIES:
             if key in data["reg_outputs"] and data["reg_outputs"][key].shape[0] != nframes:
                 raise ValueError(f"{where}: {key} frame count differs")
-        _validate_roi_masks(data["stat"], db, folder, where)
+        _validate_roi_masks(data["stat"], db, folder, where, round_masks)
         data["source"] = source
         planes.append(data)
     return planes
@@ -575,6 +594,22 @@ def _imaging_plane_text(field, layout):
     return f"{place}, {at}. PLACEHOLDER: indicator, location and wavelengths await metadata."
 
 
+def _rounding_corrections(planes):
+    corrections = []
+    for plane in planes:
+        label, folder = plane["source"].field.label, plane["source"].folder
+        weights = [np.asarray(roi["lam"]) for roi in plane["stat"]]
+        rounded = [round_weights(w, folder) for w in weights]
+        changed = sum(int(np.count_nonzero(new != old)) for (new, _), old in zip(rounded, weights))
+        if changed:
+            corrections.append(Correction(
+                f"{label}'s mask weights (Suite2p's lam) were rounded to float32 in pixel_mask; the largest change is {max(worst for _, worst in rounded):.3g} of the weight itself. The unrounded weights are in stat_lam and in the archived stat.npy",
+                f"{changed} of {sum(w.size for w in weights)} weights",
+                "this Suite2p run stored lam as float64, and NWB's pixel masks hold float32",
+            ))
+    return corrections
+
+
 def _mask_corrections(planes):
     """What load_mark_export trimmed, for the file."""
     found = [(data["source"].field.label, *trimmed) for data in planes for trimmed in data.get("trimmed", ())]
@@ -589,7 +624,7 @@ def _mask_corrections(planes):
     )]
 
 
-def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion=None, extras=(), trim_masks=False):
+def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion=None, extras=(), trim_masks=False, round_masks=False):
     """Build ophys interfaces plus a byte-exact source archive for fields without an NWB equivalent.
 
     `root` is one Suite2p output folder or several; each plane folder's field comes from `match_planes`.
@@ -616,7 +651,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
 
     root = resolve_suite2p_source(root, [file.path for file in prepared.acquisition.files])
     is_mat = _mat_source(root) is not None
-    planes = load_suite2p(root, prepared, trim_masks=trim_masks)
+    planes = load_suite2p(root, prepared, trim_masks=trim_masks, round_masks=round_masks)
     base = source_base(root)
     nwb = build_nwbfile(
         prepared.session,
@@ -661,8 +696,8 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
             "The traces and registration series here hold only this acquisition's frames. ROIs, classification and summary images come from the whole run, "
             "and the archived source files are uncut."
         )
-    nwb.notes = notes
-    record_corrections(nwb, _mask_corrections(planes))
+    add_notes(nwb, notes)
+    record_corrections(nwb, [*_mask_corrections(planes), *(_rounding_corrections(planes) if round_masks else [])])
     gating_means = _add_gating_trace(nwb, prepared)
     _add_scanimage_tables(nwb, prepared, _companion_rows(companion))
     _add_in_progress(nwb, prepared)
@@ -895,7 +930,7 @@ def build_suite2p_nwbfile(prepared, root, metadata=None, mapping=None, companion
     return nwb
 
 
-def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=(), trim_masks=False, packet_range=None):
+def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=None, allow_incomplete=False, extras=(), trim_masks=False, packet_range=None, round_masks=False):
     """Write, then independently verify; no upload or automatic organization. `root` is one Suite2p folder or several."""
     from pynwb import NWBHDF5IO
     from .convert import prepare_session
@@ -906,16 +941,16 @@ def convert_suite2p(log, tiffs, root, output, file=None, metadata=None, raw_nwb=
 
     mapping = None
     if _mat_source(root) is None:
-        load_suite2p(root, prepared, trim_masks=trim_masks)
+        load_suite2p(root, prepared, trim_masks=trim_masks, round_masks=round_masks)
         mapping = prove_frame_mapping(prepared.acquisition, root)
     companion = read_companion(raw_nwb, prepared) if raw_nwb is not None else None
     with NWBHDF5IO(str(output), "w") as io:
-        io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion, extras=extras, trim_masks=trim_masks))
-    verify_suite2p(prepared, output, root, tiffs, companion=companion, mapping=mapping, extras=extras, trim_masks=trim_masks)
+        io.write(build_suite2p_nwbfile(prepared, root, metadata, mapping, companion, extras=extras, trim_masks=trim_masks, round_masks=round_masks))
+    verify_suite2p(prepared, output, root, tiffs, companion=companion, mapping=mapping, extras=extras, trim_masks=trim_masks, round_masks=round_masks)
     return prepared
 
 
-def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, extras=(), trim_masks=False):
+def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, extras=(), trim_masks=False, round_masks=False):
     """Compare HDF5 against fresh NumPy files and independently parsed TIFF headers, exactly."""
     import h5py
     from ..virmen.verify import verify_round_trip, _check_series
@@ -940,7 +975,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
     root = resolve_suite2p_source(root, tiffs)
     base = source_base(root)
     is_mat = _mat_source(root) is not None
-    mat_planes = load_suite2p(root, prepared, trim_masks=trim_masks) if is_mat else []
+    mat_planes = load_suite2p(root, prepared, trim_masks=trim_masks, round_masks=round_masks) if is_mat else []
     planes = [data["source"] for data in mat_planes] if is_mat else match_planes(root, prepared.acquisition)
     with h5py.File(output) as f:
         scan = f["processing/ophys"]
@@ -989,7 +1024,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
                 mask = segmentation["pixel_mask"][cursor:end]
                 equal(mask["x"], roi["xpix"], "mask x")
                 equal(mask["y"], roi["ypix"], "mask y")
-                equal(mask["weight"], roi["lam"], "mask weights")
+                equal(mask["weight"], round_weights(roi["lam"], root)[0] if round_masks else roi["lam"], "mask weights")
                 cursor = end
                 for key, value in roi.items():
                     equal(json.loads(segmentation[f"stat_{key}"].asstr()[i]), value, f"stat.{key}")

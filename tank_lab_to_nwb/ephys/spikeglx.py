@@ -108,7 +108,8 @@ def sync_channel(stream):
     raise SpikeGLXError(f"{stream.bin_path}: a {stream.kind} file has no SY channel")
 
 
-def _memmap(stream):
+def open_memmap(stream):
+    """The file's int16 samples x saved channels, mapped read-only."""
     if not stream.bin_path.is_file():
         raise SpikeGLXError(f"{stream.bin_path}: binary file not found")
     return np.memmap(stream.bin_path, dtype="<i2", mode="r", shape=(stream.n_samples, stream.n_channels))
@@ -116,7 +117,7 @@ def _memmap(stream):
 
 def read_channel(stream, channel, start=0, stop=None):
     """One saved channel as int16, read a slice at a time."""
-    data = _memmap(stream)
+    data = open_memmap(stream)
     stop = stream.n_samples if stop is None else min(stop, stream.n_samples)
     out = np.empty(max(stop - start, 0), dtype="<i2")
     for position in range(start, stop, _SLICE_SAMPLES):

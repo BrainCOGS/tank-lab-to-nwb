@@ -30,10 +30,11 @@ converter follows the lab's definition of how they line up, from U19's `Behavior
 | Case | The pipeline gives | The converter |
 |---|---|---|
 | A saved trial past the last trial pulse (recording stopped early) | no iteration indices | stops, naming the trial |
-| A trial whose synced iteration count differs from the log's | some iterations without indices; the pipeline's regular status can still be 1, because it accepts any number of small mismatches when the only big one is the last trial (S8b: 22 trials) | stops, naming the trial |
+| A NIDQ trial whose synced iteration count differs from the log's | some iterations without indices; the pipeline's regular status can still be 1, because it accepts any number of small mismatches when the only big one is the last trial (S8b: 22 trials) | stops, naming the trial |
 | More saved trials than trial pulses (rec 730: 274 against 264) | the pipeline's code fails | stops, giving the counts |
 | The trial running when ViRMEn saved the log (`currentTrial`) | nothing: it isn't in the DB's trials | not written: it isn't in the behavior series either |
 | Regular and fixed matching both fail (rec 80) | only `iteration_idx_vector_from_virmen`: each trial's start pulse plus ViRMEn's logged times, marked lower accuracy | stops, unless `allow_virmen_borrowed` (`--allow-virmen-borrowed`), which converts with those vectors and records `vectors: virmen_borrowed` |
+| A OneBox trial with fewer pulses than logged iterations, every trial pulse there | nothing: the counts are off | estimates and flags the iterations without a pulse ("Missing OneBox pulses" below); `estimate_missing_pulses=False` (`--no-estimate-missing-pulses`) stops |
 | Sessions before 2021-06-01 (digital-word counter) | nothing: U19 refuses them | stops (rec 33) |
 
 ### Which lines
@@ -157,6 +158,59 @@ ms from their pulses at stalls. Both sessions convert with `--allow-virmen-borro
 times, marked lower accuracy). Two of 888's mismatches were first-iteration pulses 6.20 and 7.42 ms ahead of their
 trial pulse; those are now assigned correctly, but the missing pulses remain.
 
+## Missing OneBox pulses
+
+Both sessions above, and nearly every OneBox session, lack a few iteration pulses: median 16 of about 190,000. The rig loses
+them. `nidaqPulseNewIteration.cpp` starts a thread per pulse, and all of them write one line; when the writes are held up,
+pulses overlap, and one that sets a line already high has no rise.
+
+`pulse_gaps.match_pulses` finds which iterations these are. In a trial the pulse follows ViRMEn's logged time by a nearly
+constant delay (99 % within 1.7 ms), except that a stall holds it up, by much the same after every stall of the same length (half
+within 1 ms, 90 % within 9 ms, of the median of the 15 most alike in the session's complete trials). The recorded pulses are matched to the logged
+iterations in order, by an exact least-cost match whose costs are how often pulses are early, late or lost in complete
+trials. A pulse too long or cut short marks a hold-up. Then:
+
+- Every recorded pulse keeps its measured time. Trials whose pulses all match the log aren't touched. A trial can also have the
+  right count and a gap, when it was given the next trial's first pulse; both trials are then matched again.
+- An iteration without a pulse gets its logged time plus its trial's usual delay, plus what stalls like the one after it
+  add, moved only as far as needed to stay strictly between the measured pulses around it. A straight line between those
+  would be off by most of a stall (340 ms after a reward).
+- A trial's first iteration gets the time of the trial's own pulse, which the same call sends. The two are about 3.5 ms
+  apart, in either order, so no fixed offset does better.
+- The session is refused if a stretch lacks over 25 % of its pulses, if under 80 % of a trial's pulses are within 5 ms of
+  the log, if a trial has pulses to spare, if no whole trial gives the usual delay, or if the recording ends too early.
+
+`ephys_iteration_edges` says of each iteration where its time comes from (`time_source`), whether another match is at least
+1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). After a stall
+that is the range seen after stalls like it. The correction in the file lists the estimated iterations. A NIDQ with one pulse per iteration is never estimated.
+
+## Missing counter writes
+
+A NIDQ that records ViRMEn's iteration counter can lack a write too: one of 330,897 in a session of 2025, the last one before
+ViRMEn stopped. The counter's six bits hold the iteration's number modulo 64, so a skipped value says exactly which iteration
+is missing (`counter_order.fill_gaps`). Every recorded write keeps its time and only the missing iterations are estimated,
+with the usual delay and the session's like stalls as above, and flagged (`time_source`, `possible_error`). It is on by
+default, recorded as a provisional correction, and `--no-estimate-missing-pulses` refuses such a session. The session is also
+refused if the values don't account for every logged iteration in order, if more than 62 iterations of a trial or 25 % of them are
+missing, or if the writes don't follow the log.
+
+Hiding writes of 10 complete sessions (1 to 6 a trial, beside stalls, first, last): the missing iterations were always found
+exactly and no other time moved. An estimate is 0.2 ms off in the median and 1.8 ms in 95 % of cases, before a stall 0.6 and
+9 ms, and within its `possible_error` in over 99 %. The session's very last write is different: while ViRMEn shuts down it
+can come over 30 s late, so if it is missing its `possible_error` reaches to the end of the recording.
+
+## Counter values out of order
+
+On some NIDQ sessions (3 of 25 looked at) every counter value is there once per iteration, but
+some are out of order, so bit 0 changes too few times and the pipeline refuses the session. `nidaqSync2.cpp` writes each
+value from a thread of its own; when writes are held up the threads queue, by up to 0.15 s, and can write in another
+order. With `--restore-counter-order` (off by default, a provisional correction) `counter_order.restore_order` reads all six bits:
+
+- The nth change of the lines is the nth iteration. No time is moved, and trials in order get exactly the pipeline's edges.
+- The iterations of a stretch out of order are `uncertain`. `possible_error` reaches back to when they would have been written
+  had nothing waited, or to where their own value was written, whichever is further.
+- A trial with a value missing or twice is refused.
+
 ## Units only
 
 A sorting that nothing ties to a recording, such as a sorting of a clip whose place in the recording isn't recorded
@@ -180,6 +234,24 @@ length must contain the raw file's sample count, and no spike may lie past its e
 the raw file's sample 0: its DB parameters trim nothing, and on S3 the CatGT sorts (jobs 728, 729) and the raw sorts
 (1053, 1054) put spikes at the same samples (nearest-spike offset peaks at 0 with ±1–2 samples of detection jitter,
 99.99 % within 2 ms).
+
+### When the sorter's files don't say
+
+Some older folders name no input and no length. Then the raw voltage decides (`ephys/raw_evidence.py`; `--no-raw-voltage-check`
+refuses such a sorting as before). In five 20 s windows from start to end, the voltage at each of the 20 largest units is
+projected on the unit's template and averaged at its spike times, moved by every lag up to 300 samples to each side. In every
+window at least 60 % of the units, and at least 10 units, must have their largest average within 3 samples of their spike times.
+A probe that fails has its units left out; the session is refused if none is left. A sorting whose recorded length
+disagrees with the raw file is refused without looking. A cut probe with spikes past the end of its file is judged the same way.
+
+The limits come from 43 sortings of 31 sessions (Kilosort 2 to 4). Of the 42 known or believed to be right, 38 pass. Two of the others
+fade for part of the recording, and two have no spikes left in the last window, after behavior ended. The 43rd, long known
+to be of another recording, has no spikes at its times. Against 300 deliberately wrong pairs (sample 0 moved by 5, 20, 60,000 or
+-3,000,000 samples, another session's sorting, another probe's) no window passed: the most was 45 % of the units.
+
+Because every window has to pass, a weak stretch of a right sorting also fails. A sample 0 that is wrong by 3 samples (0.1 ms) or
+less isn't noticed. The numbers are in the file: `raw_voltage_check_<probe>` in `processing/ecephys`, a row of
+`provisional_corrections`, and `sample_origin_check` in `sorting_<probe>`.
 
 ## How far to trust it
 

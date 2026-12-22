@@ -13,9 +13,10 @@ from pynwb import NWBHDF5IO
 from pynwb.misc import Units
 from u19_alignment.ephys.pulses import pipeline_index_lag
 
-from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, record_corrections, Correction
+from ..corrections import AFTER_BEHAVIOR, PROVISIONAL, RAW_VOLTAGE, Correction, record_corrections
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
-from .probe import add_probe_electrodes, raw_channels
+from .probe import add_probe_electrodes, probe_geometry, raw_channels
+from .raw_evidence import METHOD, check_raw_voltage
 from .sorting import read_sorting
 
 # Allen's term for the whole brain, the most these files can honestly claim; the pipeline's probe locations aren't used yet.
@@ -29,6 +30,10 @@ TIME_MEANING = (
 
 class SampleOriginError(ValueError):
     """The sorted samples can't be shown to start where the raw AP file starts."""
+
+
+class UnrecordedOriginError(SampleOriginError):
+    """The sorter's files don't settle it, but don't contradict it either: the raw voltage can (raw_evidence.py)."""
 
 
 @dataclass(frozen=True)
@@ -124,11 +129,14 @@ def _rows_table(name, description, rows):
     ])
 
 
-def check_sample_origin(sorted_probe, stream):
-    """Refuse a sorting whose sample 0 can't be shown to be sample 0 of the raw AP file. Returns how it was shown."""
+def check_sample_origin(sorted_probe, stream, cut=False):
+    """Refuse a sorting whose sample 0 can't be shown to be sample 0 of the raw AP file. Returns how it was shown.
+
+    With `cut`, the probe's spikes near the end of its file are left out on request, so spikes past the end are a reason
+    to look at the raw voltage (UnrecordedOriginError), not to refuse."""
     origin, bounds = sorted_probe.sample_origin, sorted_probe.n_sorted_samples
     if origin.startswith("unknown") and bounds is None:
-        raise SampleOriginError(f"{sorted_probe.folder}: nothing says which binary was sorted or how many samples it had, so its spike samples can't be put on the raw file's clock")
+        raise UnrecordedOriginError(f"{sorted_probe.folder}: nothing says which binary was sorted or how many samples it had, so its spike samples can't be put on the raw file's clock")
     if bounds is not None and not bounds[0] <= stream.n_samples <= bounds[1]:
         told = f"{bounds[0]} samples" if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]} samples"
         raise SampleOriginError(f"{sorted_probe.folder}: the sorter read {told}, but {stream.bin_path.name} has {stream.n_samples}. A trimmed or concatenated input moves sample 0, and nothing here says by how much.")
@@ -138,7 +146,8 @@ def check_sample_origin(sorted_probe, stream):
         over, allowed = last - (stream.n_samples - 1), sorted_probe.padded_end_samples
         if allowed is None or over > allowed:
             limit = "" if allowed is None else f"; Kilosort 4 can time a spike at most nt0min = {allowed} samples past the end"
-            raise SampleOriginError(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples){limit}")
+            kind = UnrecordedOriginError if cut else SampleOriginError
+            raise kind(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples){limit}")
         n_past = sum(int(np.count_nonzero(train >= stream.n_samples)) for train in sorted_probe.spike_samples)
         past = (f"; {n_past} spike{'s' if n_past != 1 else ''} up to {over} samples past the end of the file kept as sorted: Kilosort 4 fills its last "
                 f"batch by holding the last sample and times a spike at its template's trough, nt0min = {allowed} samples into a template that starts in the file")
@@ -160,16 +169,49 @@ def probe_spike_times(folder, to_seconds, stop=None):
     return to_seconds(samples if stop is None else samples[samples < stop])
 
 
-def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
-    """Read each probe's sorting, add its electrodes, and put its spikes on the file's clock. `sorter_folders` maps probe name to folder."""
-    prepared = []
+@dataclass(frozen=True)
+class OriginEvidence:
+    """A probe whose sorting doesn't show where its sample 0 is, and what the raw voltage said about it."""
+
+    probe: str
+    folder: Path
+    why: str  # what the sorter's files leave open
+    verdict: object  # raw_evidence.Verdict
+    units: int
+    spikes: int
+
+
+def _origin(sorted_probe, stream, cut, raw_voltage_check):
+    """`cut` is the probe's ProbeCut or None. Returns (how sample 0 was shown, OriginEvidence or None). `how` is None if the raw voltage doesn't show it."""
+    try:
+        return check_sample_origin(sorted_probe, stream, cut is not None), None
+    except UnrecordedOriginError as error:
+        if not raw_voltage_check:
+            raise
+        why = str(error)
+    channels = raw_channels(probe_geometry(stream.bin_path), sorted_probe.channel_map, sorted_probe.channel_positions)[0]
+    verdict = check_raw_voltage(sorted_probe.folder, stream if cut is None else replace(stream, n_samples=cut.sample), channels)
+    evidence = OriginEvidence(stream.bin_path.name.split(".")[-3], sorted_probe.folder, why, verdict, sorted_probe.unit_ids.size, sorted_probe.n_spikes)
+    return f"the raw voltage, because the sorter's files leave it open ({why}). {verdict}; see raw_voltage_check_{evidence.probe}" if verdict.holds else None, evidence
+
+
+def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None, raw_voltage_check=True, evidence=None):
+    """Read each probe's sorting, add its electrodes, and put its spikes on the file's clock. `sorter_folders` maps probe name to folder.
+
+    `raw_voltage_check` lets the raw voltage settle a sample 0 the sorter's files leave open. A probe it doesn't settle is
+    left out; SampleOriginError if that leaves none. The `evidence` list, if given, gets every OriginEvidence."""
+    prepared, judged = [], []
     iterations = np.concatenate(sync.iteration_seconds)
     for name, folder in sorter_folders.items():
         if name not in sync.probe_streams:
             raise KeyError(f"{folder}: sorted probe {name} has no raw AP file in the session folder")
         stream = sync.probe_streams[name]
         sorted_probe = read_sorting(folder, (bombcell_folders or {}).get(name))
-        how = check_sample_origin(sorted_probe, stream)
+        how, found = _origin(sorted_probe, stream, sync.probe_cuts.get(name), raw_voltage_check)
+        if found is not None:
+            judged.append(found)
+        if how is None:
+            continue
         electrodes = add_probe_electrodes(nwbfile, stream.bin_path, location=LOCATION)
         channels, channel_source, difference, offset = raw_channels(electrodes, sorted_probe.channel_map, sorted_probe.channel_positions)
         position_check = (difference, offset, channel_source)
@@ -194,7 +236,34 @@ def prepare_units(nwbfile, sync, sorter_folders, bombcell_folders=None):
         times_of = partial(probe_spike_times, sorted_probe.folder, lambda samples, name=name, rate=rate: sync.clock.probe_samples_to_session(name, samples, rate=rate), stop)
         observed = tuple(sync.clock.probe_samples_to_session(name, [0, sync.used_samples(name)], rate=rate))
         prepared.append((ProbeUnits(name, sorted_probe, electrodes, times_of, counts, position_check, stream.rate, peak, departure, observed, sorted_spikes - int(counts.sum())), how))
+    if not prepared and judged:
+        raise SampleOriginError(" ".join(f"{e.why}. The raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}." for e in judged))
+    if evidence is not None:
+        evidence += judged
     return prepared
+
+
+def origin_corrections(evidence):
+    """What the raw voltage settled, or didn't, for the file."""
+    return [
+        Correction(f"{e.probe}'s sorting was taken as made from this recording because its spikes fit the raw voltage", f"{e.units} units, {e.spikes} spikes", f"{e.why}. {e.verdict}", RAW_VOLTAGE)
+        if e.verdict.holds else
+        Correction(f"{e.probe}'s units were left out", f"{e.units} units, {e.spikes} spikes", f"{e.why}, and the raw voltage doesn't show it either: {'; '.join(e.verdict.problems)}", RAW_VOLTAGE)
+        for e in evidence
+    ]
+
+
+def _evidence_table(e):
+    w = e.verdict.windows
+    return _table(f"raw_voltage_check_{e.probe}", (
+        f"Does {e.probe}'s sorting belong to this recording? {'Yes' if e.verdict.holds else 'NOT SHOWN, so its units were left out'}. {METHOD} {e.verdict.limits} Sorter folder: {e.folder}."), [
+        ("start_sample", "First sample of the window in the AP file.", np.array([x.start for x in w])),
+        ("stop_sample", "End of the window, not included.", np.array([x.stop for x in w])),
+        ("units_tested", "The window's largest units with enough spikes.", np.array([x.units for x in w])),
+        ("units_at_spike_times", "Of those, units whose average peaks at their spike times.", np.array([x.found for x in w])),
+        ("median_lag", "Median over units of where the average peaks, in samples after the spike time.", np.array([x.lag for x in w])),
+        ("median_strength", "Median over units of the average at the spike times, in standard errors.", np.array([x.strength for x in w])),
+    ])
 
 
 def cut_corrections(sync, prepared):
@@ -297,10 +366,10 @@ def alignment_rows(sync, prepared=()):
     n_iterations = sum(np.asarray(e).size for e in sync.edges)
     seconds = np.concatenate(sync.iteration_seconds)
     rows = [
-        ("rule", "pulse per iteration, recording clock", RULE),
+        ("rule", "pulse per iteration, recording clock", RULE + (" EXCEPT the iterations the recording has no pulse for, whose times are estimated: see gaps.method." if sync.vectors == "estimated_gaps" else "")),
         ("probe_clock", clock.probe_clock, PROBE_CLOCK_MEANING[clock.probe_clock]),
         ("iteration_time", sync.iteration_time, ITERATION_TIME_MEANING[sync.iteration_time]),
-        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
+        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "estimated_gaps": "Every recorded pulse times its iteration, as under regular, but the recording lacks some: those iterations have no edge and an estimated time. See the gaps.* rows, and time_source in ephys_iteration_edges.", "restored_order": "Every iteration takes a measured change of the counter's lines, but some of the counter's values were recorded out of order, so the pipeline's count of bit 0 fails. See the order.* rows, and uncertain in ephys_iteration_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
         ("sync.file", stream.bin_path.name, f"The {stream.kind} file whose lines carry ViRMEn's trial and iteration signals and the 1 Hz sync wave. Its first sample is t = 0."),
         *_line_rows(sync.lines),
         ("sync.rate", repr(stream.rate), f"Its calibrated rate from the meta file ({'niSampRate' if stream.kind == 'nidq' else 'obSampRate'}), which divides the indices. The DB stores it rounded to a float, which the pipeline didn't compute with."),
@@ -313,6 +382,7 @@ def alignment_rows(sync, prepared=()):
         ("iterations.with_edge", str(n_edges), "Of those, iterations whose index sits at an edge of the line."),
         ("iterations.first_time", repr(float(seconds[0])), "The first iteration's time in this file: when behavior began in the recording."),
         ("iterations.last_time", repr(float(seconds[-1])), "The last iteration's time."),
+        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match, stream.kind == "nidq")),
         ("between_iterations", "interpolated", "A time that isn't an iteration's, such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its distance from the first or last one outside them (VirmenDataInterface's rule). Trials the pipeline didn't sync, or with a different iteration count, stop the conversion."),
     ]
     for name, sync_fit in clock.probes.items():
@@ -354,6 +424,40 @@ def alignment_rows(sync, prepared=()):
     return rows
 
 
+GAP_METHOD = (
+    "In a trial the pulse follows ViRMEn's logged time by a nearly constant delay, except that a stall after the logging holds it up. The recorded pulses are matched "
+    "to the logged iterations in order, exactly (dynamic programming), at the least cost by how often pulses are early, late or lost in complete trials, a pulse of odd length being where writes were held up. "
+    "An iteration left without a pulse is timed at its logged time plus its trial's usual delay, plus how late the pulse is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours; a trial's first iteration "
+    "is timed at the trial's own pulse, which the same call sends. Pulses are never moved."
+)
+
+
+COUNTER_GAP_METHOD = (
+    "The iteration counter's six bits name the iteration (its number modulo 64), so a skipped value says exactly which iteration has no write. Every recorded write times the iteration it names and is never moved. "
+    "An iteration without one is timed at its logged time plus its trial's usual delay, plus how late the write is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours."
+)
+
+
+def _gap_rows(match, counter=False):
+    if match is None:
+        return []
+    if counter:
+        error = match.possible_error[match.missing]
+        return [
+            ("gaps.method", "the counter's own values", COUNTER_GAP_METHOD),
+            ("gaps.estimated", str(int(match.missing.sum())), "Iterations with no recorded write, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
+            ("gaps.possible_error_ms", f"median {np.median(error) * 1e3:.1f}, largest {error.max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges)."),
+        ]
+    missing, error = match.missing, match.possible_error
+    return [
+        ("gaps.method", "least-cost match to ViRMEn's logged times", GAP_METHOD),
+        ("gaps.estimated", str(int(missing.sum())), "Iterations with no recorded pulse, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
+        ("gaps.estimated_from_trial_pulse", str(int(match.from_trial_pulse.sum())), "Of those, a trial's first iteration, estimated at the trial's own pulse. In complete trials the two are 3.5 ms apart in the median and 7.6 ms in 99.9 %, in either order."),
+        ("gaps.uncertain", str(int(match.uncertain.sum())), "Iterations, estimated or measured, for which another placement of the gap is at least 1/100 as likely (uncertain in ephys_iteration_edges)."),
+        ("gaps.possible_error_ms", f"median {np.median(error[missing]) * 1e3:.1f}, largest {error[missing].max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges). It is largest where ViRMEn stalled after the logging: then it is the range of the pulse's place after stalls of the same length."),
+    ]
+
+
 LINE_MEANING = {
     "source": "Where the trial and iteration pulses were read: digital (bits of the digital word) or analog (OneBox XA inputs over a threshold).",
     "trial": "The channel carrying a pulse at each trial's start.",
@@ -392,6 +496,29 @@ def sorting_rows(probe, how):
     return rows
 
 
+def _order_rows(match):
+    error = match.possible_error
+    return [
+        ("order.method", "nth change, nth iteration", "The counter's six bits show each logged iteration's value exactly once per trial, some out of order. The nth change of the lines is given to the nth iteration, so every time is measured and none is moved. ViRMEn writes each value from a thread of its own, and threads that were held up together wrote in another order."),
+        ("order.trials", ", ".join(str(t + 1) for t in match.trials), "Trials (1-based) with values out of order."),
+        ("order.uncertain", str(int(match.uncertain.sum())), "Iterations in the stretches out of order (uncertain in ephys_iteration_edges)."),
+        ("order.possible_error_ms", f"median {np.median(error[match.uncertain]) * 1e3:.1f}, largest {error.max() * 1e3:.1f}", "How far those iterations can be from their time: back to when they would have been written had no write waited, or to where their own value was written, whichever is further (possible_error in ephys_iteration_edges)."),
+    ]
+
+
+def _gap_columns(match):
+    if match is None:
+        return []
+    source = np.full(match.seconds.size, "measured pulse", dtype=object)
+    source[match.missing] = "ESTIMATED from the log"
+    source[match.from_trial_pulse] = "ESTIMATED at the trial pulse"
+    return [
+        ("time_source", "Where time comes from: this iteration's own measured pulse, or an ESTIMATE because the recording has no pulse for it (gaps.method in ephys_sync_alignment).", source),
+        ("uncertain", "True if this iteration may belong to another pulse, or to none: another match is nearly as good, or the counter's values are out of order there.", match.uncertain),
+        ("possible_error", "Seconds time could be off by, for an estimated or uncertain iteration; 0 for the others, whose pulse was measured.", match.possible_error),
+    ]
+
+
 def _add_ecephys_tables(nwbfile, sync, prepared):
     module = nwbfile.create_processing_module("ecephys", "How behavior and spikes were put on the recording's clock, and what sorted the spikes.")
     module.add(_rows_table("ephys_sync_alignment", "How the behavior and the ephys streams were put on one clock, and how far to trust it.", alignment_rows(sync, prepared)))
@@ -408,9 +535,10 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         ("trial", "1-based trial in session order (the trials table's row + 1).", trial),
         ("iteration", "1-based iteration within the trial.", iteration),
         ("pipeline_index", "The sample index the pipeline stores for this iteration (BehaviorSync.sync_data iteration_idx_vector).", index),
-        ("edge_sample", "Sample of the sync stream where the line changed for this iteration, or -1 if the pipeline borrowed this index from ViRMEn's times.", edge),
+        ("edge_sample", "Sample of the sync stream where the line changed for this iteration, or -1 if there is no such edge: the iteration's pulse wasn't recorded or, where ephys_sync_alignment's vectors say so, its index is borrowed from ViRMEn's times. Its time is then not a measurement.", edge),
         ("edge_time", "The edge's time in this file (half a sample before its first high sample), NaN if there's no edge.", edge_time),
         ("time", "The iteration's time in this file, by ephys_sync_alignment's iteration_time: the behavior frames' timestamps.", np.concatenate(sync.iteration_seconds)),
+        *_gap_columns(sync.match),
         *[(f"time_on_{name}", f"The same time on {name}'s own clock: seconds since the first sample of its AP file by sample / imSampRate, through the inverse of its sync map (ephys_sync_maps). Compare spike_times.npy / imSampRate with it.", np.concatenate(sync.iteration_seconds_on_probe(name))) for name in sync.probe_streams],
     ]))
     knot_probe, knot_seconds, knot_values = [], [], []
@@ -430,7 +558,7 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         module.add(_rows_table(f"sorting_{probe.name}", f"What sorted {probe.name}, from which input, and which files were read.", sorting_rows(probe, how)))
 
 
-def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
+def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None, raw_voltage_check=True):
     """The NWB file for behavior with sorted units, ready to write.
 
     `companions` (a companions.Companions) adds the laser gate, GLM-HMM states and legacy timing it names; what they
@@ -446,10 +574,13 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
         "session_description": f"ViRMEn behavior of {sync.session.lab_meta.get('experiment_name', 'an unnamed experiment')} with spike-sorted Neuropixels units, both on the ephys recording's clock.",
     }
     nwbfile = build_nwbfile(sync.session, {**placeholder, **(metadata or {})})
-    prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders)
+    evidence = []
+    prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders, raw_voltage_check, evidence)
     add_units(nwbfile, prepared, with_observed=bool(sync.probe_cuts))
-    record_corrections(nwbfile, cut_corrections(sync, prepared))
+    record_corrections(nwbfile, [*cut_corrections(sync, prepared), *origin_corrections(evidence)])
     _add_ecephys_tables(nwbfile, sync, prepared)
+    for found in evidence:
+        nwbfile.processing["ecephys"].add(_evidence_table(found))
     if companions:
         from .companions import add_companions
 
@@ -466,8 +597,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     return nwbfile, prepared
 
 
-def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
-    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes)
+def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None, raw_voltage_check=True):
+    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes, raw_voltage_check=raw_voltage_check)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(nwbfile)
     return prepared

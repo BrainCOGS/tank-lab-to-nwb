@@ -13,6 +13,7 @@ from pathlib import Path
 import h5py
 from pynwb import NWBHDF5IO
 
+from ..corrections import add_notes
 from ..virmen.convert import KEYWORDS, PLACEHOLDER_METADATA, build_nwbfile
 from ..virmen.verify import _check_series, verify_round_trip
 from .convert import NoBehaviorPacketsError, _add_gating_trace, _add_in_progress, _add_scanimage_tables, conversion_report, prepare_session
@@ -34,7 +35,7 @@ def build_timing_nwbfile(prepared, metadata=None, notes=""):
         "session_description": "ViRMEn behavior and the times of its two-photon imaging frames, without the images.",
         **(metadata or {}),
     })
-    nwbfile.notes = f"{NOTES} {notes}".strip()
+    add_notes(nwbfile, f"{NOTES} {notes}".strip())
     _add_gating_trace(nwbfile, prepared)
     _add_scanimage_tables(nwbfile, prepared)
     _add_in_progress(nwbfile, prepared)

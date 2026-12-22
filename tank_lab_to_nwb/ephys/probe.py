@@ -12,6 +12,7 @@ multi-shank probe), each linked to one Neuropixels device per probe that carries
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -82,6 +83,13 @@ def add_probe_electrodes(nwbfile, ap_bin, location="unknown", interface=None):
         positions=np.asarray(recording.get_channel_locations(), dtype="float64"),
         shank_ids=np.asarray(probe.shank_ids).astype(str),
     )
+
+
+def probe_geometry(ap_bin):
+    """What raw_channels needs of a probe (name and positions), without adding anything to a file."""
+    import probeinterface
+
+    return SimpleNamespace(name=probe_name(ap_bin), positions=np.asarray(probeinterface.read_spikeglx(Path(ap_bin).with_suffix(".meta")).contact_positions, dtype="float64"))
 
 
 def raw_channels(electrodes, channel_map, channel_positions, tolerance_um=0.5):

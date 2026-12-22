@@ -5,12 +5,16 @@ The writer splits spike trains with an argsort and maps them per unit. This rere
 stored times exactly. Electrode rows, unit labels and the behavior session are checked too.
 """
 
+import re
 from pathlib import Path
 
 import h5py
 import numpy as np
 
+from ..corrections import ESTIMATED, PROVISIONAL, read_corrections
 from ..virmen.verify import RoundTripError, verify_round_trip
+from . import spikeglx as sg
+from .counter_order import COUNTS
 
 
 def _strings(values):
@@ -34,6 +38,83 @@ def _check_iterations(f, sync):
         raise RoundTripError("the behavior frames' timestamps aren't the iteration times")
 
 
+def _raw_counter(stream, lines, samples):
+    """The counter's value just after `samples`, and whether a line it or the trial pulse uses changed at each, from the file's bytes."""
+    trial, bit = (int(lines[name].rsplit(" ", 1)[1]) for name in ("trial", "iteration"))
+    word = np.asarray(sg.read_channel(stream, sg.digital_channel(stream, 0))).view(np.uint16)
+    # Writes that were held up come out in bursts, so the next one can follow sooner than the lines are given to settle.
+    until = np.append(samples[1:], word.size) - 1
+    settled = (word[np.minimum(samples + int(0.0006 * stream.rate), until)] >> bit) & (COUNTS - 1)
+    changed = (word[samples] ^ word[samples - 1]) & ((COUNTS - 1) << bit | 1 << trial) != 0
+    return settled, changed
+
+
+def _check_order(f, sync):
+    """Every iteration sits on a change of the lines, and reads its own number except where it is flagged as uncertain."""
+    table = f["processing/ecephys/ephys_iteration_edges"]
+    edge, time, error, uncertain, number, trial = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain", "iteration", "trial"))
+    uncertain = uncertain.astype(bool)
+    read, changed = _raw_counter(sync.sync_stream, sync.lines, edge)
+    if not changed.all() or not np.all(np.diff(edge) > 0):
+        raise RoundTripError("an iteration isn't at a change of the counter's lines of its own")
+    if not np.array_equal(time, (edge - 0.5) / sync.sync_stream.rate + sync.clock.shift):
+        raise RoundTripError("an iteration's time isn't its edge's")
+    if np.any((read != number % COUNTS) & ~uncertain):
+        raise RoundTripError("an iteration whose counter reads another number isn't flagged as uncertain")
+    for t in np.unique(trial[uncertain]):
+        here = uncertain & (trial == t)
+        if not np.array_equal(np.sort(read[here]), np.sort(number[here] % COUNTS)):
+            raise RoundTripError(f"trial {t}: the uncertain iterations' counter values aren't theirs in another order")
+    if not np.array_equal(error > 0, uncertain):
+        raise RoundTripError("possible_error isn't given for exactly the uncertain iterations")
+    if f"{int(uncertain.sum())} iterations" not in [row["count"] for row in read_corrections(f) if row["status"] == PROVISIONAL]:
+        raise RoundTripError("the file's corrections don't record its uncertain iterations")
+
+
+def _raw_iteration_edges(stream, lines, chunk=10_000_000):
+    """The iteration line's rising edges from the file's bytes, not through SpikeInterface as session.py reads it."""
+    kind, number, *bit = re.fullmatch(r"X([AD])(\d+)(?: bit (\d+))?", lines["iteration"]).groups()
+    channel = sg.analog_channel(stream, int(number)) if kind == "A" else sg.digital_channel(stream, int(number))
+    edges, before = [], None
+    for start in range(0, stream.n_samples, chunk):
+        piece = np.asarray(sg.read_channel(stream, channel, start, start + chunk))
+        high = piece > lines["threshold_counts"] if kind == "A" else (piece >> int(bit[0])) & 1 == 1
+        rises = np.flatnonzero(high & ~np.concatenate([high[:1] if before is None else before, high[:-1]]))
+        edges.append(rises + start)
+        before = high[-1:]
+    return np.concatenate(edges)
+
+
+def _check_estimates(f, sync):
+    """Iterations flagged as measured are exactly the recording's pulses, and every other one is flagged and bounded."""
+    table = f["processing/ecephys/ephys_iteration_edges"]
+    if sync.match is None:
+        if "time_source" in table:
+            raise RoundTripError("ephys_iteration_edges flags estimates, but none were made")
+        return 0
+    if sync.vectors == "restored_order":
+        _check_order(f, sync)
+        return 0
+    edge, time, error, uncertain = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain"))
+    measured = _strings(table["time_source"][:]) == "measured pulse"
+    if sync.sync_stream.kind == "nidq":
+        read, changed = _raw_counter(sync.sync_stream, sync.lines, edge[measured])
+        if not changed.all() or not np.array_equal(read, table["iteration"][:][measured] % COUNTS) or np.any(edge[~measured] != -1):
+            raise RoundTripError("an iteration flagged as measured isn't at a write of its own number")
+    elif not np.array_equal(edge[measured], (raw := _raw_iteration_edges(sync.sync_stream, sync.lines))[raw >= edge[measured][0]]) or np.any(edge[~measured] != -1):
+        raise RoundTripError("the iterations flagged as measured aren't the recording's iteration pulses, one for one")
+    if not np.array_equal(time[measured], (edge[measured] - 0.5) / sync.sync_stream.rate + sync.clock.shift):
+        raise RoundTripError("a measured iteration's time isn't its pulse's")
+    if not np.all(np.diff(time) > 0):
+        raise RoundTripError("an estimated time isn't strictly between its neighbours")
+    if np.any(error[~measured] <= 0) or np.any((error > 0) != (~measured | uncertain.astype(bool))):
+        raise RoundTripError("possible_error isn't given for exactly the estimated and uncertain iterations")
+    n = int(np.count_nonzero(~measured))
+    if [row["count"] for row in read_corrections(f) if row["status"] == (PROVISIONAL if sync.sync_stream.kind == "nidq" else ESTIMATED) and "are estimates, not measurements" in row["what"]] != [f"{n} iterations"]:
+        raise RoundTripError(f"the file's corrections don't record its {n} estimated iterations")
+    return n
+
+
 def verify_ephys(sync, prepared, nwbfile_path):
     """Raise RoundTripError at the first stored value that differs from the sources. Returns counts checked."""
     verify_round_trip(sync.session, nwbfile_path)
@@ -41,6 +122,8 @@ def verify_ephys(sync, prepared, nwbfile_path):
     with h5py.File(nwbfile_path, "r") as f:
         _check_iterations(f, sync)
         checked["iterations"] = int(sum(np.size(t) for t in sync.iteration_seconds))
+        if estimated := _check_estimates(f, sync):
+            checked["estimated_iterations"] = estimated
         units = f["units"]
         index = units["spike_times_index"][:]
         times = units["spike_times"]  # read a probe's slice at a time

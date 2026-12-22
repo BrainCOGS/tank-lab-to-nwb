@@ -10,7 +10,7 @@ from dataclasses import dataclass, field as dataclass_field, replace
 import numpy as np
 from ndx_tank_metadata.registry import Field
 
-from ..corrections import NO_DATA, Correction
+from ..corrections import DERIVED, NO_DATA, Correction
 from .coerce import LossyConversionError, coerce
 from .loader import Enum, FunctionHandle, drop_never_run_trials, records
 from .registry import converter_registry
@@ -1018,6 +1018,31 @@ def encode_setting(value):
     return json.dumps(_plain(value))
 
 
+def derived_num_trials(log):
+    """What `numTrials` would hold in a log saved without it, or None if the log can't show it.
+
+    ViRMEn adds 1 at each trial's end (ExperimentLog.logEnd, since 2020-11-16), so it is the number of saved trials that
+    ended, except when a session was stopped between a trial's end and logExtras: that trial was counted but not saved. Then the
+    last block runs on after its last saved trial for at least a trial's length. So the count is given only if the block
+    ends sooner than the shortest trial after it. Of 587 logs that have numTrials (2020-2026), the 5 where it is one more
+    than the saved trials all fail that test, and it equals the saved trials in all 538 that pass it.
+    """
+    blocks = [(block, records(block["trial"])) for block in records(log["block"])]
+    if not blocks or not blocks[-1][1]:
+        return None
+    try:
+        last_block, last = blocks[-1]
+        durations = [float(np.ravel(trial["duration"])[0]) for _, trials in blocks for trial in trials]
+        ended = [float(np.ravel(trial["iterations"])[0]) > 0 for _, trials in blocks for trial in trials]
+        start, end = (float(np.ravel(trial["start"])[0]) for trial in (last[0], last[-1]))
+        left = float(np.ravel(last_block["duration"])[0]) - (end + durations[-1] - start)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    if not all(ended) or not np.all(np.isfinite(durations)) or not abs(left) < min(durations):
+        return None
+    return len(ended)
+
+
 def normalize_log(log, file, registry=None, round_float32=None):
     """Normalize a decoded log. Raises LossyConversionError rather than change a value.
 
@@ -1027,6 +1052,9 @@ def normalize_log(log, file, registry=None, round_float32=None):
     Trial slots ViRMEn preallocated and never ran, after a block's last trial, are left out and listed in
     coverage.dropped (see loader.ran_trials)."""
     log, never_run = drop_never_run_trials(log)
+    num_trials = derived_num_trials(log) if "numTrials" not in log else None
+    if num_trials is not None:
+        log = {**log, "numTrials": np.array([[float(num_trials)]])}
     normalizer = _Normalizer(log, str(file), registry or converter_registry(), round_float32)
     for block, (first, last) in never_run.items():
         normalizer.coverage.dropped[f"log.block({block}).trial({first}:{last})"] = (
@@ -1038,4 +1066,11 @@ def normalize_log(log, file, registry=None, round_float32=None):
         Correction(f"block {block}'s trial slots {first} to {last}, after its last real trial, were left out", f"{last - first + 1} trial slots", "they never ran: start NaN, no iterations, time, position or choice", NO_DATA)
         for block, (first, last) in never_run.items()
     ]
+    if num_trials is not None:
+        session.corrections.append(Correction(
+            f"numTrials, which this log lacks, was set to {num_trials}, the number of its trials that ended",
+            "1 value",
+            "ViRMEn's version of the day didn't save it. It adds 1 at each trial's end, and this log's last block ends too soon after its last trial for another one to be missing",
+            DERIVED,
+        ))
     return session

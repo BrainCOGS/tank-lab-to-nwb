@@ -12,12 +12,22 @@ from ..npy import load_npy
 
 def reconstruct_frame(raw, registration, settings, index):
     """Apply saved shifts to a TIFF page; Suite2p uint16 divides by two, int16 does not."""
-    if settings.get("do_bidiphase") or settings.get("bidiphase", 0) or settings.get("two_step_registration"):
-        raise ValueError("Mapping reconstruction supports no bidiphase correction and one registration pass only")
+    if settings.get("two_step_registration"):
+        raise ValueError("Mapping reconstruction supports one registration pass only")
+    # Suite2p 1 saves the shift it used with the registration's outputs, and 0.x with the settings (its ops).
+    bidiphase = registration.get("bidiphase", settings.get("bidiphase"))
+    if bidiphase is None and settings.get("do_bidiphase"):
+        raise ValueError("Suite2p corrected the bidirectional phase, but its folder doesn't say by how many pixels")
     if raw.dtype == np.uint16:
         raw = (raw // 2).astype("int16")
     elif raw.dtype != np.int16:
         raise ValueError(f"Unsupported source dtype: {raw.dtype}")
+    if bidiphase := int(bidiphase or 0):  # odd lines moved along x before registration; the pixels moved away from keep their values
+        raw, lines = raw.copy(), raw[1::2]
+        if bidiphase > 0:
+            raw[1::2, bidiphase:] = lines[:, :-bidiphase]
+        else:
+            raw[1::2, :bidiphase] = lines[:, -bidiphase:]
     frame = np.roll(raw, (-int(registration["yoff"][index]), -int(registration["xoff"][index])), axis=(0, 1))
     if not settings.get("nonrigid", False):
         return frame

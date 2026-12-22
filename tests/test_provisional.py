@@ -15,6 +15,7 @@ from tank_lab_to_nwb.ephys.convert_session import convert, probe_cuts_of, sessio
 from tank_lab_to_nwb.ephys.session import SessionSyncError, build_session_sync
 from tank_lab_to_nwb.imaging import convert_suite2p as cli
 from tank_lab_to_nwb.imaging.convert import prepare_session
+from tank_lab_to_nwb.imaging.convert_timing import convert_timing
 from tank_lab_to_nwb.imaging.suite2p import convert_suite2p
 from tank_lab_to_nwb.imaging.suite2p_mat import load_mark_export
 from tank_lab_to_nwb.virmen.coerce import LossyConversionError
@@ -381,3 +382,66 @@ def test_trimming_is_only_for_the_matlab_export(tmp_path, log, tiffs, run, monke
     _with_log(monkeypatch, log)
     with pytest.raises(ValueError, match="trim_masks"):
         cli.convert("session.mat", run, tmp_path / "out", tiffs, trim_masks=True)
+
+
+def _with_float64_weights(run, value=0.0046927162555993746):
+    path = run / "plane0" / "stat.npy" if (run / "plane0").is_dir() else next(run.rglob("plane*/stat.npy"))
+    stat = np.load(path, allow_pickle=True)
+    for roi in stat:
+        roi["lam"] = np.asarray(roi["lam"], dtype=np.float64) + value
+    np.save(path, stat)
+    return stat
+
+
+def test_float64_mask_weights_are_refused_by_default(tmp_path, log, tiffs, run, monkeypatch):
+    _with_log(monkeypatch, log)
+    _with_float64_weights(run)
+    with pytest.raises(ValueError, match="lam"):
+        cli.convert("session.mat", run, tmp_path / "out", tiffs)
+
+
+def test_float64_mask_weights_are_rounded_when_asked(tmp_path, log, tiffs, run, monkeypatch):
+    _with_log(monkeypatch, log)
+    weights = np.concatenate([roi["lam"] for roi in _with_float64_weights(run)])
+    output = cli.convert("session.mat", run, tmp_path / "out", tiffs, round_masks=True)
+    with h5py.File(output) as f:
+        groups = f["processing/ophys/ImageSegmentation"].values()
+        held = [g for g in groups if np.array_equal(g["pixel_mask"]["weight"][()], weights.astype("float32"))]
+        assert held
+        exact = np.concatenate([json.loads(text) for text in held[0]["stat_lam"].asstr()[()]])
+        assert np.array_equal(exact, weights)  # the file still holds the weights unrounded
+    notes, table = _notes(output)
+    assert "mask weights" in notes and "e-08 of the weight itself" in notes
+    assert table["status"].tolist() == ["provisional"]
+
+
+@pytest.mark.parametrize("kind", ["suite2p", "timing"])
+def test_a_correction_of_the_log_and_one_of_the_images_share_the_notes(tmp_path, log, tiffs, run, monkeypatch, kind):
+    del log["numTrials"], log["numTrialsTry"]
+    (block,) = log["block"]
+    block["duration"] = block["trial"][-1]["duration"].astype(float)
+    if kind == "suite2p":
+        _with_log(monkeypatch, log)
+        _with_float64_weights(run)
+        output = cli.convert("session.mat", run, tmp_path / "out", tiffs, round_masks=True)
+    else:
+        output = tmp_path / "times.nwb"
+        convert_timing(log, tiffs, output, file="session.mat")
+    notes, table = _notes(output)
+    assert "numTrials" in notes and ("Companion to the raw TIFF" if kind == "suite2p" else "no imaging data") in notes
+    assert ("mask weights" in notes) == (kind == "suite2p")
+    assert [status.split(":")[0].split(" ")[0] for status in table["status"]] == ["accepted", "provisional"][: len(table)]
+    assert len(table) == (2 if kind == "suite2p" else 1)
+
+
+def test_rounding_past_float32s_precision_is_refused(tmp_path, log, tiffs, run, monkeypatch):
+    _with_log(monkeypatch, log)
+    _with_float64_weights(run, value=1e300)
+    with pytest.raises(ValueError, match="own precision"):
+        cli.convert("session.mat", run, tmp_path / "out", tiffs, round_masks=True)
+
+
+def test_rounding_masks_is_not_for_the_matlab_export(tmp_path, log, tiffs, export, monkeypatch):
+    _with_log(monkeypatch, log)
+    with pytest.raises(ValueError, match="round_masks"):
+        cli.convert("session.mat", export, tmp_path / "out", tiffs, round_masks=True)

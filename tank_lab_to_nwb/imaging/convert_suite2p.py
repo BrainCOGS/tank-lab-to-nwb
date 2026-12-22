@@ -25,12 +25,13 @@ from .suite2p import _mat_source, _relative, _roots, _sources, convert_suite2p, 
 from .suite2p_artifacts import artifact_inventory, verify_combined
 
 
-def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=(), trim_masks=False, packet_range=None):
+def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=(), trim_masks=False, packet_range=None, round_masks=False):
     """Write and verify, then report source inventory and measured alignment beside NWB.
 
     `extras` add more to the file, such as photostim.PhotostimSession; see build_suite2p_nwbfile.
     `trim_masks`, off by default, is a provisional correction: drop a suite2pout.mat's mask pixels outside the image, and
-    note it in the file.
+    note it in the file. `round_masks`, off by default too, writes float64 mask weights as float32, and only those; the
+    largest relative change is noted in the file.
     """
     roots = [Path(root), *map(Path, extra)]
     output, tiffs = Path(output), _expand(tiffs)
@@ -46,7 +47,7 @@ def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=F
     path = staging / "suite2p.nwb"
     base = source_base(roots)
     combined = {_relative(folder, base) if len(roots) > 1 else ".": verify_combined(folder) for folder in roots}
-    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras, trim_masks=trim_masks, packet_range=packet_range)
+    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras, trim_masks=trim_masks, packet_range=packet_range, round_masks=round_masks)
     with h5py.File(path) as f:
         corrections = read_corrections(f)
         evidence = (
@@ -98,6 +99,7 @@ def main():
     parser.add_argument("--raw-nwb", type=Path, help="The raw TIFF NWB file of this acquisition, to check and record.")
     parser.add_argument("--allow-incomplete", action="store_true", help="Convert TIFFs that can't be shown to be the whole acquisition, such as split copies without ScanImage settings, and record that.")
     parser.add_argument("--trim-masks", action="store_true", help="PROVISIONAL: drop a suite2pout.mat's mask pixels outside the image instead of refusing them, and record it.")
+    parser.add_argument("--round-masks", action="store_true", help="PROVISIONAL: write a Suite2p folder's float64 mask weights as float32 instead of refusing them, and record the largest relative change.")
     add_packet_range(parser)
     args = parser.parse_args()
     try:
@@ -111,6 +113,7 @@ def main():
             allow_incomplete=args.allow_incomplete,
             trim_masks=args.trim_masks,
             packet_range=args.packets,
+            round_masks=args.round_masks,
         )
     except NoBehaviorPacketsError as error:
         parser.exit(2, f"{error}\n")

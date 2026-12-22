@@ -8,7 +8,7 @@ import pytest
 
 from tank_lab_to_nwb.virmen.coerce import LossyConversionError
 from tank_lab_to_nwb.virmen.loader import Enum
-from tank_lab_to_nwb.virmen.session import ConversionError, normalize_log
+from tank_lab_to_nwb.virmen.session import ConversionError, derived_num_trials, normalize_log
 from tests.synthetic_log import L, NIL, R, lr_cell, make_block, make_log, make_maze, make_trial, make_version, port_cell, ports, scalar, single
 
 
@@ -970,3 +970,34 @@ def test_doorstop_licks_that_break_the_layout_are_refused(change):
         trials[1]["licks"] = np.concatenate([licks, licks[-1:]])
     with pytest.raises(ConversionError, match="licks: row 1"):
         _normalize(make_log([make_block(trials)]))
+
+
+class TestNumTrialsOfALogWithoutIt:
+    """ViRMEn saves numTrials since 2020-11-16; the 2021 imaging rig ran a version that didn't."""
+
+    @staticmethod
+    def _log(left=0.0, n=3, **extra):
+        trials = [make_trial(start=2.0 + 10.0 * i) for i in range(n)]
+        end = 2.0 + 10.0 * (n - 1) + float(trials[-1]["duration"].item())
+        log = make_log([make_block(trials, duration=scalar(end - 2.0 + left))], **extra)
+        del log["numTrials"], log["numTrialsTry"]
+        return log
+
+    def test_it_is_the_number_of_trials_that_ended_and_is_noted(self):
+        session = _normalize(self._log())
+        assert session.lab_meta["num_trials"] == 3
+        (correction,) = session.corrections
+        assert "numTrials" in correction.what and "set to 3" in correction.what and correction.status.startswith("accepted")
+
+    def test_a_block_that_runs_on_for_a_trials_length_may_miss_one_so_it_is_refused(self):
+        with pytest.raises(ConversionError, match="numTrials"):
+            _normalize(self._log(left=5.0))
+
+    def test_a_trial_that_never_ended_is_refused(self):
+        log = self._log()
+        log["block"][0]["trial"][-1]["iterations"] = scalar(0)
+        assert derived_num_trials(log) is None
+
+    def test_a_log_that_has_it_keeps_its_own_value(self):
+        session = _normalize(make_log([make_block([make_trial()])], numTrials=scalar(7)))
+        assert session.lab_meta["num_trials"] == 7 and session.corrections == []
