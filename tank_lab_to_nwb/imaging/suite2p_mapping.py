@@ -20,7 +20,9 @@ def reconstruct_frame(raw, registration, settings, index):
     if not settings.get("nonrigid", False):
         return frame
     rows, cols = raw.shape
-    by, bx = settings["block_size"]
+    by, bx = (int(size) for size in settings["block_size"])  # some runs saved it as floats
+    if [by, bx] != list(settings["block_size"]):
+        raise ValueError(f"Mapping reconstruction needs a whole block_size, not {settings['block_size']}")
     ny = 1 if by >= rows else int(np.ceil(1.5 * rows / by))
     nx = 1 if bx >= cols else int(np.ceil(1.5 * cols / bx))
     ys = np.linspace(0, rows - min(rows, by), ny).astype(int) + min(rows, by) // 2
