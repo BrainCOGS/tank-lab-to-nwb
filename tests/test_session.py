@@ -1039,10 +1039,12 @@ class TestNumTrialsOfALogWithoutIt:
         return log
 
     def test_it_is_the_number_of_trials_that_ended_and_is_noted(self):
-        session = _normalize(self._log())
+        session = _normalize(self._log(left=0.75))
         assert session.lab_meta["num_trials"] == 3
         (correction,) = session.corrections
-        assert "numTrials" in correction.what and "set to 3" in correction.what and correction.status.startswith("accepted")
+        assert "numTrials" in correction.what and "set to 3" in correction.what
+        assert correction.status == "provisional"
+        assert "3 saved trials" in correction.why and "0.75 s" in correction.why
 
     def test_a_block_that_runs_on_for_a_trials_length_may_miss_one_so_it_is_refused(self):
         with pytest.raises(ConversionError, match="numTrials"):
