@@ -52,7 +52,7 @@ class Series:
     timestamps: np.ndarray
     unit: str
     description: str
-    clock: str  # "frames" (position rows) or "all" (time rows, including the ITI)
+    clock: str  # "frames", "all" (including the ITI), or a series-specific clock
     container: str | None = None  # None, or the pynwb interface that holds this series
     spatial: bool = False
 
@@ -260,6 +260,8 @@ class _Normalizer:
         """(iteration, value) of a 2xN array, or None for a preallocated array nothing filled."""
         if _is_empty(cell):
             return np.zeros(0), np.zeros(0)
+        if not isinstance(cell, np.ndarray) or cell.ndim != 2 or cell.dtype.kind not in "fiub":
+            self.fail(field.path, "expected a numeric two-dimensional lick array", row)
         all_nan = cell.dtype.kind == "f" and bool(np.isnan(cell).all())
         if cell.shape[0] != 2:
             if not all_nan:
@@ -316,12 +318,14 @@ class _Normalizer:
         if field.transform == "per_lick":
             return self._per_lick_column(field, cells)
         if field.transform == "licks":
-            split = [self._split_licks(field, cell, row) for row, cell in enumerate(cells)]
+            states = self._lick_states if field.path == TRIAL + "licks" else {}
+            split = [self._split_licks(field, ABSENT if row in states else cell, row) for row, cell in enumerate(cells)]
             preallocated = any(part is None for part in split)
             split = [(np.zeros(0), np.zeros(0)) if part is None else part for part in split]
             if not any(len(part[0]) for part in split):
                 reason = field.notes if preallocated else "All-NaN in every trial of this session, which means no licks."
-                self.coverage.omitted[field.path] = reason
+                if not states:
+                    self.coverage.omitted[field.path] = reason
                 return []
             return self._pair_columns(field, split)
         name = field.name
@@ -691,7 +695,32 @@ class _Normalizer:
             needs_review=SESSION_END in clock.anchors or (end_miss is not None and abs(end_miss) > END_MISS_FOR_REVIEW),
         )
 
+    def _iteration_lick_states(self, rows):
+        states = {}
+        for row, trial in enumerate(rows):
+            value = trial.get("licks", ABSENT)
+            if (not isinstance(value, np.ndarray) or value.ndim != 2 or not value.size
+                    or value.dtype.kind not in "fiub" or np.isnan(value).all()):
+                continue
+            frames, ticks = len(trial["position"]), np.asarray(trial["time"]).size
+            iterations = np.asarray(trial.get("iterations"))
+            count = len(value)
+            if count != ticks and (count != frames or iterations.size != 1 or iterations.item() != count):
+                continue
+            if count == 2:
+                events, readings = value
+                event_layout = (
+                    np.all(np.isfinite(value)) and np.all(events == np.floor(events))
+                    and np.all((1 <= events) & (events <= ticks)) and np.all(events[1:] >= events[:-1])
+                    and np.all(readings == np.floor(readings)) and np.all(readings >= 0)
+                )
+                if event_layout:
+                    self.fail(TRIAL + "licks", "fits both the event and per-iteration layouts", row)
+            states[row] = value
+        return states
+
     def _trial_columns(self, trials, rows, offsets):
+        self._lick_states = self._iteration_lick_states(rows)
         special = {TRIAL + "start"}
         columns = self.table(rows, TRIAL, "trial_column", special=special | {f"{TRIAL}stimulusTable.{n}" for n in ("Hits", "NTotal", "PostProb")})
         start_field = self.registry[TRIAL + "start"]
@@ -917,6 +946,16 @@ class _Normalizer:
             data = stacked(field, None, by_frames)
             series.append(Series(name, data, frames, "n.a.", UNREGISTERED, "frames"))
             self.coverage.written[path] = [name]
+        by_layout = {}
+        for row, value in self._lick_states.items():
+            values, stamps = by_layout.setdefault((value.shape[1], value.dtype.name), ([], []))
+            values.append(value)
+            stamps.append(all_stamps[row][:len(value)])
+        for (width, dtype), (values, stamps) in by_layout.items():
+            name = "LickState" if len(by_layout) == 1 else f"LickState_{width}ch_{dtype}"
+            series.append(Series(name, np.concatenate(values), np.concatenate(stamps), "n.a.",
+                                 "Recorded per-iteration lick samples in their original channel order.", name))
+            self.coverage.written.setdefault(TRIAL + "licks", []).append(name)
         return series
 
     def _frame_value(self, field, value, expected, row):

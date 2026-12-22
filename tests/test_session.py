@@ -914,3 +914,19 @@ def test_required_empty_world_name_is_refused():
     log["version"]["name"] = ""
     with pytest.raises(ConversionError, match=r"log.version.name: .*required"):
         _normalize(log)
+
+
+def test_iteration_lick_states_use_the_logged_frame_clock():
+    states = np.array([[0, 1], [1, 1], [1, 0]], dtype="float32")
+    trials = [make_trial(licks=states), make_trial(start=9.0, licks=np.array([[1], [2]], dtype="float32"))]
+    session = _normalize(make_log([make_block(trials)]))
+    series = _series(session, "LickState")
+    np.testing.assert_array_equal(series.data, states)
+    np.testing.assert_array_equal(series.timestamps, _series(session, "position").timestamps[:3])
+    assert _column(session.trials, "licks_iteration").index.tolist() == [0, 1]
+
+
+def test_licks_which_fit_both_layouts_are_refused():
+    licks = np.array([[1, 2], [1, 2]], dtype="float32")
+    with pytest.raises(ConversionError, match="licks: row 0: .*both"):
+        _normalize(make_log([make_block(make_trial(n_frames=2, licks=licks))]))
