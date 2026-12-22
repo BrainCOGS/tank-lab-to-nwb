@@ -300,7 +300,7 @@ def alignment_rows(sync, prepared=()):
         ("rule", "pulse per iteration, recording clock", RULE + (" EXCEPT the iterations the recording has no pulse for, whose times are estimated: see gaps.method." if sync.vectors == "estimated_gaps" else "")),
         ("probe_clock", clock.probe_clock, PROBE_CLOCK_MEANING[clock.probe_clock]),
         ("iteration_time", sync.iteration_time, ITERATION_TIME_MEANING[sync.iteration_time]),
-        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "estimated_gaps": "Every recorded pulse times its iteration, as under regular, but the OneBox lost some: those iterations have no edge and an estimated time. See the gaps.* rows, and time_source in ephys_iteration_edges.", "restored_order": "Every iteration takes a measured change of the counter's lines, but some of the counter's values were recorded out of order, so the pipeline's count of bit 0 fails. See the order.* rows, and uncertain in ephys_iteration_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
+        ("vectors", sync.vectors, {"regular": "The pipeline's regular pulse matching (BehaviorSync.regular_sync_status 1).", "fixed": "The pipeline's fix path (fixed_sync_status 1), which u19_alignment no longer lets succeed: where pulses were missing it filled in ViRMEn's logged times; see iterations.with_edge.", "estimated_gaps": "Every recorded pulse times its iteration, as under regular, but the recording lacks some: those iterations have no edge and an estimated time. See the gaps.* rows, and time_source in ephys_iteration_edges.", "restored_order": "Every iteration takes a measured change of the counter's lines, but some of the counter's values were recorded out of order, so the pipeline's count of bit 0 fails. See the order.* rows, and uncertain in ephys_iteration_edges.", "virmen_borrowed": "LOWER ACCURACY, converted only because it was asked for: the pipeline's pulse matching failed, so each iteration is its trial's start pulse plus ViRMEn's logged time (iteration_idx_vector_from_virmen), with no drift correction within a trial."}[sync.vectors]),
         ("sync.file", stream.bin_path.name, f"The {stream.kind} file whose lines carry ViRMEn's trial and iteration signals and the 1 Hz sync wave. Its first sample is t = 0."),
         *_line_rows(sync.lines),
         ("sync.rate", repr(stream.rate), f"Its calibrated rate from the meta file ({'niSampRate' if stream.kind == 'nidq' else 'obSampRate'}), which divides the indices. The DB stores it rounded to a float, which the pipeline didn't compute with."),
@@ -313,7 +313,7 @@ def alignment_rows(sync, prepared=()):
         ("iterations.with_edge", str(n_edges), "Of those, iterations whose index sits at an edge of the line."),
         ("iterations.first_time", repr(float(seconds[0])), "The first iteration's time in this file: when behavior began in the recording."),
         ("iterations.last_time", repr(float(seconds[-1])), "The last iteration's time."),
-        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match)),
+        *(_order_rows(sync.match) if sync.vectors == "restored_order" else _gap_rows(sync.match, stream.kind == "nidq")),
         ("between_iterations", "interpolated", "A time that isn't an iteration's, such as a trial's stop or a block's start, is placed linearly between the iterations around it, or keeps its distance from the first or last one outside them (VirmenDataInterface's rule). Trials the pipeline didn't sync, or with a different iteration count, stop the conversion."),
     ]
     for name, sync_fit in clock.probes.items():
@@ -363,9 +363,22 @@ GAP_METHOD = (
 )
 
 
-def _gap_rows(match):
+COUNTER_GAP_METHOD = (
+    "The iteration counter's six bits name the iteration (its number modulo 64), so a skipped value says exactly which iteration has no write. Every recorded write times the iteration it names and is never moved. "
+    "An iteration without one is timed at its logged time plus its trial's usual delay, plus how late the write is after this session's stalls of the same length if ViRMEn stalled after it, moved only as far as needed to stay strictly between its measured neighbours."
+)
+
+
+def _gap_rows(match, counter=False):
     if match is None:
         return []
+    if counter:
+        error = match.possible_error[match.missing]
+        return [
+            ("gaps.method", "the counter's own values", COUNTER_GAP_METHOD),
+            ("gaps.estimated", str(int(match.missing.sum())), "Iterations with no recorded write, whose time is an ESTIMATE (time_source in ephys_iteration_edges)."),
+            ("gaps.possible_error_ms", f"median {np.median(error) * 1e3:.1f}, largest {error.max() * 1e3:.1f}", "Possible error of the estimated times (possible_error in ephys_iteration_edges)."),
+        ]
     missing, error = match.missing, match.possible_error
     return [
         ("gaps.method", "least-cost match to ViRMEn's logged times", GAP_METHOD),

@@ -241,7 +241,7 @@ def session_parser():
     parser.add_argument("--cut-probe", nargs=3, action="append", default=[], metavar=("PROBE", "SAMPLE", "REASON"), help="Use a probe damaged near its end only before this sample of its AP file. Needs --raw-bands (empty) and --no-sync-edges.")
     parser.add_argument("--round-float32", type=float, metavar="LIMIT", help="PROVISIONAL: round float64 log values to their declared float32, refusing any change over LIMIT (in the field's own unit).")
     parser.add_argument("--drop-unlogged-pulses", action=argparse.BooleanOptionalAction, default=True, help="For a log that stops before the recording does, leave out the last trial's pulses after its last logged iteration, if every other pulse matches the log. With --no-drop-unlogged-pulses such a session is refused.")
-    parser.add_argument("--estimate-missing-pulses", action=argparse.BooleanOptionalAction, default=True, help="Estimate and flag the times of iterations whose pulse a OneBox lost, if every recorded pulse matches the log. With --no-estimate-missing-pulses such a session is refused.")
+    parser.add_argument("--estimate-missing-pulses", action=argparse.BooleanOptionalAction, default=True, help="Estimate and flag the times of iterations whose pulse a OneBox lost, or whose write a NIDQ's iteration counter skips, if every recorded pulse matches the log. With --no-estimate-missing-pulses such a session is refused.")
     parser.add_argument("--restore-counter-order", action=argparse.BooleanOptionalAction, default=False, help="PROVISIONAL correction: convert a NIDQ session whose iteration counter was recorded once per iteration but with values out of order, and flag the uncertain iterations.")
     return parser
 

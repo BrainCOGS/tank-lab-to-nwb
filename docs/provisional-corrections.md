@@ -34,6 +34,9 @@ Iterations whose pulse a OneBox lost get an estimated time and are flagged, by d
 OneBox pulses are estimated and flagged, by the rule settled on 2026-12-22`. `--no-estimate-missing-pulses` refuses such a
 session. See [ephys-timing.md](ephys-timing.md#missing-onebox-pulses).
 
+Iterations whose write a NIDQ's iteration counter skips are treated the same way, also by default, but the `status` is
+provisional. See [ephys-timing.md](ephys-timing.md#missing-counter-writes).
+
 ## What the file records
 
 Each correction is one line in `NWBFile.notes`, starting with `PROVISIONAL CORRECTION` if it is still to be confirmed and

@@ -97,8 +97,11 @@ def _check_estimates(f, sync):
         return 0
     edge, time, error, uncertain = (table[name][:] for name in ("edge_sample", "time", "possible_error", "uncertain"))
     measured = _strings(table["time_source"][:]) == "measured pulse"
-    raw = _raw_iteration_edges(sync.sync_stream, sync.lines)
-    if not np.array_equal(edge[measured], raw[raw >= edge[measured][0]]) or np.any(edge[~measured] != -1):
+    if sync.sync_stream.kind == "nidq":
+        read, changed = _raw_counter(sync.sync_stream, sync.lines, edge[measured])
+        if not changed.all() or not np.array_equal(read, table["iteration"][:][measured] % COUNTS) or np.any(edge[~measured] != -1):
+            raise RoundTripError("an iteration flagged as measured isn't at a write of its own number")
+    elif not np.array_equal(edge[measured], (raw := _raw_iteration_edges(sync.sync_stream, sync.lines))[raw >= edge[measured][0]]) or np.any(edge[~measured] != -1):
         raise RoundTripError("the iterations flagged as measured aren't the recording's iteration pulses, one for one")
     if not np.array_equal(time[measured], (edge[measured] - 0.5) / sync.sync_stream.rate + sync.clock.shift):
         raise RoundTripError("a measured iteration's time isn't its pulse's")
@@ -107,7 +110,7 @@ def _check_estimates(f, sync):
     if np.any(error[~measured] <= 0) or np.any((error > 0) != (~measured | uncertain.astype(bool))):
         raise RoundTripError("possible_error isn't given for exactly the estimated and uncertain iterations")
     n = int(np.count_nonzero(~measured))
-    if [row["count"] for row in read_corrections(f) if row["status"] == ESTIMATED] != [f"{n} iterations"]:
+    if [row["count"] for row in read_corrections(f) if row["status"] == (PROVISIONAL if sync.sync_stream.kind == "nidq" else ESTIMATED) and "are estimates, not measurements" in row["what"]] != [f"{n} iterations"]:
         raise RoundTripError(f"the file's corrections don't record its {n} estimated iterations")
     return n
 

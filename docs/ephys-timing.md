@@ -182,7 +182,22 @@ trials. A pulse too long or cut short marks a hold-up. Then:
 
 `ephys_iteration_edges` says of each iteration where its time comes from (`time_source`), whether another match is at least
 1/100 as likely (`uncertain`), and how far off it can be (`possible_error`). After a stall
-that is the range seen after stalls like it. The correction in the file lists the estimated iterations. NIDQ sessions are never estimated.
+that is the range seen after stalls like it. The correction in the file lists the estimated iterations. A NIDQ with one pulse per iteration is never estimated.
+
+## Missing counter writes
+
+A NIDQ that records ViRMEn's iteration counter can lack a write too: one of 330,897 in a session of 2025, the last one before
+ViRMEn stopped. The counter's six bits hold the iteration's number modulo 64, so a skipped value says exactly which iteration
+is missing (`counter_order.fill_gaps`). Every recorded write keeps its time and only the missing iterations are estimated,
+with the usual delay and the session's like stalls as above, and flagged (`time_source`, `possible_error`). It is on by
+default, recorded as a provisional correction, and `--no-estimate-missing-pulses` refuses such a session. The session is also
+refused if the values don't account for every logged iteration in order, if more than 62 iterations of a trial or 25 % of them are
+missing, or if the writes don't follow the log.
+
+Hiding writes of 10 complete sessions (1 to 6 a trial, beside stalls, first, last): the missing iterations were always found
+exactly and no other time moved. An estimate is 0.2 ms off in the median and 1.8 ms in 95 % of cases, before a stall 0.6 and
+9 ms, and within its `possible_error` in over 99 %. The session's very last write is different: while ViRMEn shuts down it
+can come over 30 s late, so if it is missing its `possible_error` reaches to the end of the recording.
 
 ## Counter values out of order
 

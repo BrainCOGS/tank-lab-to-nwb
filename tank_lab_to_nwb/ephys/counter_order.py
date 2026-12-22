@@ -1,5 +1,6 @@
-"""Put ViRMEn's counter writes back in order when a NIDQ recorded every one of them, but some in the wrong order. numpy only.
+"""Match ViRMEn's counter writes to the log when a NIDQ recorded them out of order, or missed some. numpy only.
 
+Out of order (`restore_order`):
 Each iteration sets the counter's six lines from a thread of its own (nidaqSync2.cpp). When the writes are held up the
 threads queue, by up to 0.15 s, and don't always leave the queue in the order they came. The lines then change once per
 iteration as usual, but the values are swapped, and bit 0 alone, which the pipeline counts, changes too few times.
@@ -7,11 +8,15 @@ iteration as usual, but the values are swapped, and bit 0 alone, which the pipel
 The nth change of the lines is given to the nth iteration, so every change keeps its measured time and the times stay in
 order. Where the values are out of order the iterations waited together, and any of them can have been sent earlier than
 its change, or have its own value written later. They are uncertain, by as much as that.
+
+Missing (`fill_gaps`): the counter's value names the iteration, so a value that is skipped says exactly which one has no write.
+Every write keeps its time and only those iterations are estimated, as a OneBox's are (pulse_gaps.py). There is nothing to
+choose between, so no other iteration is uncertain. Values both missing and out of order aren't resolved.
 """
 
 import numpy as np
 
-from .pulse_gaps import PulseMatch
+from .pulse_gaps import EARLY, MAX_MISSING_FRACTION, MIN_ON_TIME_FRACTION, STALL, PulseMatch, _held_up, _place
 
 COUNTS = 64  # the counter's six bits
 SAME_WRITE = 0.0003  # s: lines changing closer than this are one write; the closest two writes seen are 0.6 ms apart
@@ -41,6 +46,26 @@ def counter_writes(counter, rate):
     return counter[changes[stop - 1]].astype(np.int64), sample
 
 
+def _by_trial(values, samples, trial_samples, logged, rate, in_order):
+    """Per trial: its name, logged times, trial pulse, and the values and samples of the writes after iteration 1's.
+
+    ViRMEn clears the lines when it ends. That last 0 is left out: it is one write too many or, if the values should be
+    `in_order`, doesn't follow 63."""
+    if trial_samples.size != len(logged):
+        raise CounterOrderError(f"{trial_samples.size} trial pulses for {len(logged)} logged trials")
+    bounds = np.append(np.searchsorted(samples, trial_samples - int(BEFORE_TRIAL * rate)), samples.size)
+    for t, times in enumerate(logged):
+        times, name = np.asarray(times, dtype="float64"), f"trial {t + 1}"
+        v, at = values[bounds[t] : bounds[t + 1]], samples[bounds[t] : bounds[t + 1]]
+        if v.size and v[0] == 1 and abs(at[0] - trial_samples[t]) <= AT_TRIAL_PULSE * rate:
+            v, at = v[1:], at[1:]
+        elif v.size and at[0] - trial_samples[t] <= AT_TRIAL_PULSE * rate:
+            raise CounterOrderError(f"{name}: the counter is set to {v[0]} at the trial's pulse, not to 1")
+        if t == len(logged) - 1 and v.size and v[-1] == 0 and (v.size == times.size or in_order and v.size > 1 and v[-2] != COUNTS - 1):
+            v, at = v[:-1], at[:-1]
+        yield name, times, trial_samples[t], v, at
+
+
 def restore_order(values, samples, trial_samples, logged, rate):
     """A PulseMatch giving each logged iteration its write, and the sample of every iteration's edge.
 
@@ -49,20 +74,9 @@ def restore_order(values, samples, trial_samples, logged, rate):
     every trial has exactly one write per iteration, each value once.
     """
     values, samples, trial_samples = (np.asarray(x, dtype=np.int64) for x in (values, samples, trial_samples))
-    if trial_samples.size != len(logged):
-        raise CounterOrderError(f"{trial_samples.size} trial pulses for {len(logged)} logged trials")
-    bounds = np.append(np.searchsorted(samples, trial_samples - int(BEFORE_TRIAL * rate)), samples.size)
     edges, earliest, latest, uncertain, trials = [], [], [], [], []
-    for t, times in enumerate(logged):
-        times, n, name = np.asarray(times, dtype="float64"), len(times), f"trial {t + 1}"
-        v, at = values[bounds[t] : bounds[t + 1]], samples[bounds[t] : bounds[t + 1]]
-        own_first = v.size and v[0] == 1 and abs(at[0] - trial_samples[t]) <= AT_TRIAL_PULSE * rate
-        if own_first:
-            v, at = v[1:], at[1:]
-        elif v.size and at[0] - trial_samples[t] <= AT_TRIAL_PULSE * rate:
-            raise CounterOrderError(f"{name}: the counter is set to {v[0]} at the trial's pulse, not to 1")
-        if t == len(logged) - 1 and v.size == n and v[-1] == 0:
-            v, at = v[:-1], at[:-1]  # ViRMEn clears the lines when it ends
+    for t, (name, times, trial_sample, v, at) in enumerate(_by_trial(values, samples, trial_samples, logged, rate, in_order=False)):
+        n = times.size
         if v.size != n - 1:
             raise CounterOrderError(f"{name}: {v.size + 1} counter writes for {n} logged iterations, so some are missing or extra, not only out of order")
         place = np.arange(2, n + 1)
@@ -70,7 +84,7 @@ def restore_order(values, samples, trial_samples, logged, rate):
         if not np.array_equal(np.sort(written), place):
             wrong = int(place[np.sort(written) != place][0])
             raise CounterOrderError(f"{name}: the counter's values aren't each iteration once (first at iteration {wrong}), so some writes are missing or misread, not only out of order")
-        edge = np.append(trial_samples[t], at)
+        edge = np.append(trial_sample, at)
         seconds = (edge - 0.5) / rate
         # A stretch out of order lasts until everything before a point is something written before it.
         settled = np.append(True, np.maximum.accumulate(written) == place)
@@ -92,3 +106,69 @@ def restore_order(values, samples, trial_samples, logged, rate):
         raise CounterOrderError("the iterations' edges don't increase")
     seconds, n = (edge - 0.5) / rate, edge.size
     return PulseMatch(np.arange(n), seconds, np.concatenate(earliest), np.concatenate(latest), np.concatenate(uncertain), np.zeros(n, dtype=bool), trials), edge
+
+
+def fill_gaps(values, samples, trial_samples, logged, rate, end):
+    """A PulseMatch giving each logged iteration the write of its own number, or an estimate if it has none, and each edge (-1 for those).
+
+    Arguments as in `restore_order`; `end` is when the recording stops, in seconds. Raises CounterOrderError unless the
+    values account for every logged iteration of every trial, in order.
+    """
+    values, samples, trial_samples = (np.asarray(x, dtype=np.int64) for x in (values, samples, trial_samples))
+    matched, trials = [], []
+    for t, (name, times, trial_sample, v, at) in enumerate(_by_trial(values, samples, trial_samples, logged, rate, in_order=True)):
+        n, n_missing = times.size, times.size - 1 - v.size
+        if n_missing < 0:
+            raise CounterOrderError(f"{name}: {v.size + 1} counter writes for {n} logged iterations")
+        # Fewer than 64 are missing, so the values, which repeat every 64, leave one number for each write.
+        if n_missing >= COUNTS - 1 or n_missing > MAX_MISSING_FRACTION * n:
+            raise CounterOrderError(f"{name}: {n_missing} of {n} logged iterations have no counter write, too many to tell which")
+        number = 1 + np.cumsum((np.diff(np.append(1, v)) - 1) % COUNTS + 1)
+        if number.size and number[-1] > n:
+            raise CounterOrderError(f"{name}: the counter's values skip more iterations than the {n_missing} that are missing, so they are also out of order or misread")
+        seconds = np.full(n, np.nan)
+        seconds[np.append(0, number - 1)] = (np.append(trial_sample, at) - 0.5) / rate
+        if n_missing:
+            trials.append(t)
+        matched.append(seconds)
+    sizes = np.array([len(times) for times in logged])
+    begins = np.concatenate([[0], np.cumsum(sizes)])
+    measured = np.concatenate(matched)
+    edge = np.where(np.isfinite(measured), np.rint(np.nan_to_num(measured) * rate + 0.5), -1).astype(np.int64)
+    if np.any(np.diff(edge[edge >= 0]) <= 0):
+        raise CounterOrderError("the iterations' edges don't increase")
+    # How late each write was, and the gap to the next logged iteration, over the whole session.
+    usual = [np.asarray(times, dtype="float64") + np.nanmedian(seconds - times) for times, seconds in zip(logged, matched)]
+    late = measured - np.concatenate(usual)
+    following = [usual[t + 1][0] if t + 1 < len(usual) and usual[t + 1][0] > usual[t][-1] else np.nan for t in range(len(usual))]
+    gap = np.concatenate([np.diff(np.append(due, after)) for due, after in zip(usual, following)])
+    is_last = np.zeros(measured.size, dtype=bool)
+    is_last[begins[1:] - 1] = True
+    seconds, earliest, latest = measured.copy(), measured.copy(), measured.copy()
+    for t in trials:
+        name, at, due = f"trial {t + 1}", slice(begins[t], begins[t + 1]), usual[t]
+        chosen = np.flatnonzero(np.isfinite(matched[t]))
+        own = late[at][chosen][1:]  # not iteration 1's, which is timed by the trial pulse
+        if own.size and (np.mean(np.abs(own) <= EARLY) < MIN_ON_TIME_FRACTION or own.min() < -EARLY):
+            raise CounterOrderError(f"{name}: its counter writes don't follow the log, so the ones missing can't be placed")
+        held = np.full((3, due.size), np.nan)
+        for kind in (is_last, ~is_last):
+            seen = kind & np.isfinite(late) & (gap > STALL)
+            wanted = np.flatnonzero(np.isnan(matched[t]) & kind[at])
+            held[:, wanted] = _held_up(gap[at][wanted], gap[seen], late[seen])
+        # Nothing is logged after the session's last iteration. ViRMEn is shutting down, and writes that do come can be
+        # over 30 s late, so only the end of the recording bounds a missing one.
+        after = following[t] if np.isfinite(following[t]) else np.inf
+        possible = np.zeros((chosen.size, due.size - chosen.size + 1), dtype=bool)
+        possible[np.arange(chosen.size), chosen - np.arange(chosen.size)] = True
+        first = np.full(due.size, np.nan)
+        first[0] = matched[t][0]
+        found = _place(due, held, chosen, possible, matched[t][chosen], first, after, end)
+        if isinstance(found, str):
+            raise CounterOrderError(f"{name}: {found}")
+        _, seconds[at], earliest[at], latest[at], _ = found
+    if np.any(np.diff(seconds) <= 0):
+        raise CounterOrderError("the iterations' times don't increase")
+    nothing = np.zeros(measured.size, dtype=bool)
+    pulse = np.where(edge >= 0, np.cumsum(edge >= 0) - 1, -1)
+    return PulseMatch(pulse, seconds, earliest, latest, nothing, nothing.copy(), trials), edge
