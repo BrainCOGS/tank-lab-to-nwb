@@ -49,7 +49,8 @@ def test_nidq_lines_are_bits_1_and_2_of_the_pipelines_sample_count(nidq_file, tm
     assert np.array_equal(iteration, ((word[: trial.size] >> 2) & 1))
     assert np.array_equal(read_word.view(np.uint16), word)
     assert (how["source"], how["trial"], how["iteration"]) == ("digital", "XD0 bit 1", "XD0 bit 2")
-    with pytest.raises(sg.SpikeGLXError, match="OneBox files only"):
+    # Asked for analog, a NIDQ is read from its XA inputs (see test_ephys_nidq_analog.py); this one saves none.
+    with pytest.raises(sg.SpikeGLXError, match="no XA2; the file saves 0 analog inputs"):
         read_behavior_lines(stream, dict(source="analog"))
 
 
@@ -61,11 +62,11 @@ def test_meta_and_file_size_must_agree(nidq_file):
         sg.open_stream(path)
 
 
-def test_analog_sync_is_refused(nidq_file):
+def test_analog_sync_on_a_file_without_analog_inputs_is_refused(nidq_file):
     path, _, _, _ = nidq_file
     meta = path.with_suffix(".meta")
     meta.write_text(meta.read_text().replace("syncNiChanType=0", "syncNiChanType=1"))
-    with pytest.raises(sg.SpikeGLXError, match="analog"):
+    with pytest.raises(sg.SpikeGLXError, match="no XA0; the file saves 0 analog inputs"):
         sg.sync_edges(sg.open_stream(path))
 
 

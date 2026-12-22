@@ -130,12 +130,19 @@ def check_sample_origin(sorted_probe, stream):
         told = f"{bounds[0]} samples" if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]} samples"
         raise SampleOriginError(f"{sorted_probe.folder}: the sorter read {told}, but {stream.bin_path.name} has {stream.n_samples}. A trimmed or concatenated input moves sample 0, and nothing here says by how much.")
     last = max((int(train[-1]) for train in sorted_probe.spike_samples if train.size), default=0)
+    past = ""
     if last >= stream.n_samples:
-        raise SampleOriginError(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples)")
+        over, allowed = last - (stream.n_samples - 1), sorted_probe.padded_end_samples
+        if allowed is None or over > allowed:
+            limit = "" if allowed is None else f"; Kilosort 4 can time a spike at most nt0min = {allowed} samples past the end"
+            raise SampleOriginError(f"{sorted_probe.folder}: a spike at sample {last} is past the end of {stream.bin_path.name} ({stream.n_samples} samples){limit}")
+        n_past = sum(int(np.count_nonzero(train >= stream.n_samples)) for train in sorted_probe.spike_samples)
+        past = (f"; {n_past} spike{'s' if n_past != 1 else ''} up to {over} samples past the end of the file kept as sorted: Kilosort 4 fills its last "
+                f"batch by holding the last sample and times a spike at its template's trough, nt0min = {allowed} samples into a template that starts in the file")
     if bounds is None:
-        return f"{origin}; nothing records how many samples were sorted"
+        return f"{origin}; nothing records how many samples were sorted{past}"
     exact = "exactly" if bounds[0] == bounds[1] else f"within one batch ({bounds[0]} to {bounds[1]})"
-    return f"{origin}; the sorter read {exact} as many samples as {stream.bin_path.name} has ({stream.n_samples})"
+    return f"{origin}; the sorter read {exact} as many samples as {stream.bin_path.name} has ({stream.n_samples}){past}"
 
 
 def probe_spike_times(folder, to_seconds):
@@ -381,8 +388,11 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         module.add(_rows_table(f"sorting_{probe.name}", f"What sorted {probe.name}, from which input, and which files were read.", sorting_rows(probe, how)))
 
 
-def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None):
+def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
     """The NWB file for behavior with sorted units, ready to write.
+
+    `companions` (a companions.Companions) adds the laser gate, GLM-HMM states and legacy timing it names; what they
+    found goes into the `companion_notes` dict, if given.
 
     `raw` adds raw SpikeGLX data on the same clock and electrode rows: a dict of `raw.add_raw_ephys` options (`bands`,
     `raw_folder`, `sync_edges`, `max_seconds`); None adds nothing. What it added goes into the `raw_notes` dict, if given.
@@ -397,6 +407,12 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders)
     add_units(nwbfile, prepared)
     _add_ecephys_tables(nwbfile, sync, prepared)
+    if companions:
+        from .companions import add_companions
+
+        notes = add_companions(nwbfile, sync, companions)
+        if companion_notes is not None:
+            companion_notes.update(notes)
     if raw is not None:
         from .raw import add_raw_ephys
 
@@ -407,8 +423,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     return nwbfile, prepared
 
 
-def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None):
-    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders)
+def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
+    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(nwbfile)
     return prepared

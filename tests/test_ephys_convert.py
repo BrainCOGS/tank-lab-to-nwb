@@ -231,3 +231,54 @@ def test_two_probes_use_their_own_sync_maps(session, monkeypatch):
         )
         assert set(units[units["probe"] == "imec0"]["bombcell_label"]) == {""}
         assert units[units["probe"] == "imec1"].iloc[0]["bombcell_label"] == "NON-SOMA"
+
+
+def _spike_past_the_end(sorter, n_ap, over, ops):
+    """Add one spike `over` samples past the AP file's last sample, as Kilosort 4 can from its padded last batch."""
+    clusters = np.load(sorter / "spike_clusters.npy")
+    unit = clusters[0]
+    np.save(sorter / "spike_times.npy", np.append(np.load(sorter / "spike_times.npy"), np.uint64(n_ap - 1 + over)))
+    np.save(sorter / "spike_clusters.npy", np.append(clusters, unit))
+    np.save(sorter / "spike_templates.npy", np.append(np.load(sorter / "spike_templates.npy"), np.uint32(unit)))
+    np.save(sorter / "amplitudes.npy", np.append(np.load(sorter / "amplitudes.npy"), np.float32(20)))
+    features = np.load(sorter / "pc_features.npy")
+    np.save(sorter / "pc_features.npy", np.concatenate([features, np.zeros((1, *features.shape[1:]), features.dtype)]))
+    batches = -(-n_ap // 60000)
+    np.save(sorter / "ops.npy", np.array({"batch_size": 60000, "Nbatches": batches, "nt": 61, **ops}, dtype=object), allow_pickle=True)
+    return int(unit)
+
+
+def test_kilosort4_spikes_from_its_padded_last_batch_are_kept(session, named_log):
+    from tank_lab_to_nwb.ephys.convert import check_sample_origin
+    from tank_lab_to_nwb.ephys.sorting import read_sorting
+    from tank_lab_to_nwb.ephys.spikeglx import open_stream
+
+    # Kilosort 4 (4.1.2 to 4.1.7) holds the last sample to fill its last batch and times a spike at its template's
+    # trough, nt0min samples in: a template that starts in the file can put its spike up to nt0min samples past the end.
+    unit = _spike_past_the_end(session["sorter"], session["n_ap"], over=3, ops={"nt0min": 20})
+    how = check_sample_origin(read_sorting(session["sorter"]), open_stream(next(session["raw"].glob("*_imec0/*.ap.bin"))))
+    assert "1 spike up to 3 samples past the end" in how and "nt0min = 20" in how
+    path = convert(named_log, session["raw"], session["tmp"] / "out", {"imec0": session["sorter"].parent}, raw_bands=())
+    report = json.loads(path.with_suffix(".report.json").read_text())
+    assert report["verified"]["spikes"] == sum(v.size for v in session["trains"].values()) + 1
+    with NWBHDF5IO(str(path), "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        units = nwbfile.units.to_dataframe().set_index("cluster_id")
+        sync = build_session_sync(session["raw"], session["log"], file="log.mat")
+        end = sync.clock.probe_samples_to_session("imec0", np.array([session["n_ap"] - 1]))[0]
+        # The kept spike is still mapped through the probe's clock, past the file's last sample, not clamped to it.
+        assert 0 < units.loc[unit, "spike_times"][-1] - end < 4 / IMEC_RATE * 1.001
+        sorting = nwbfile.processing["ecephys"]["sorting_imec0"].to_dataframe().set_index("key")["value"]
+        assert "past the end" in " ".join(sorting.astype(str))
+
+
+@pytest.mark.parametrize(("over", "ops"), [(21, {"nt0min": 20}), (3, {})])
+def test_spikes_further_past_the_end_are_refused(session, over, ops):
+    from tank_lab_to_nwb.ephys.convert import check_sample_origin
+    from tank_lab_to_nwb.ephys.sorting import read_sorting
+    from tank_lab_to_nwb.ephys.spikeglx import open_stream
+
+    # Past nt0min, or with no nt0min to say how far Kilosort 4 can go, a spike past the end means another file was sorted.
+    _spike_past_the_end(session["sorter"], session["n_ap"], over=over, ops=ops)
+    with pytest.raises(SampleOriginError, match="past the end"):
+        check_sample_origin(read_sorting(session["sorter"]), open_stream(next(session["raw"].glob("*_imec0/*.ap.bin"))))

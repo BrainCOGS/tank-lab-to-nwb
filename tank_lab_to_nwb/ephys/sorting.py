@@ -73,6 +73,8 @@ class SortedProbe:
     notes: list = field(default_factory=list)
     n_spikes_read: int | None = None  # kept when spike_samples is let go after mapping
     ignored: list = field(default_factory=list)  # files in the folder (and its spikeinterface/ subfolder) this reader didn't use
+    # Kilosort 4's nt0min from ops.npy: how far past the file's end it can time a spike (see padded_end_samples), or None
+    padded_end_samples: int | None = None
 
     @property
     def n_spikes(self):
@@ -287,6 +289,21 @@ def n_sorted_samples(folder, params, sorter):
     return None
 
 
+def padded_end_samples(folder, sorter):
+    """How many samples past the end of the sorted file Kilosort 4 can time a spike, or None if nothing says.
+
+    Kilosort 4 (4.1.2 through 4.1.7, io.BinaryRWFile.padded_batch_to_torch) fills its last batch by holding the
+    last sample, matches templates there too, and times a spike at its template's trough, nt0min samples into the
+    template (template_matching.extract). Only the first batch drops spikes outside the file. So a template that
+    starts inside the file can put its spike up to nt0min samples past the end, and nothing further out.
+    """
+    ops = Path(folder) / "ops.npy"
+    if sorter != "Kilosort 4" or not ops.is_file():
+        return None
+    value = np.load(ops, allow_pickle=True).item().get("nt0min")
+    return None if value is None else int(value)
+
+
 def _ks4_batch_size(folder):
     ops = Path(folder) / "ops.npy"
     if ops.is_file():
@@ -434,6 +451,7 @@ def read_sorting(folder, bombcell_folder=None):
         sorted_input=sorted_input,
         sample_origin=sample_origin(sorted_input),
         n_sorted_samples=n_sorted_samples(folder, params, sorter),
+        padded_end_samples=padded_end_samples(folder, sorter),
         sample_rate_params=float(params.get("sample_rate", np.nan)),
         unit_ids=unit_ids,
         spike_samples=trains,

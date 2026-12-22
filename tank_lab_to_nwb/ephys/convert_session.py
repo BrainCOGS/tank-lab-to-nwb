@@ -73,7 +73,7 @@ def _kind(raw_bands):
 
 
 def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata=None, name=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None):
+            raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, *, bombcell_folders=None, behavior_lines=None, companions=None):
     """Convert, verify and report, and return the path of the file. See docs/ephys-timing.md for the two clock choices.
 
     `raw_bands` ("ap", "lf") are written from `raw_from` (default `raw_folder`) with the sync edges; see docs/ephys-raw.md.
@@ -87,11 +87,11 @@ def convert(log, raw_folder, output, sorter_folders, session_date=None, metadata
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{name or Path(log).stem}_{_kind(raw_bands)}.nwb"
     return convert_to_file(log, raw_folder, path, sorter_folders, session_date=session_date, metadata=metadata, probe_clock=probe_clock, iteration_time=iteration_time, allow_virmen_borrowed=allow_virmen_borrowed,
-                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders, behavior_lines=behavior_lines)
+                           raw_bands=raw_bands, raw_from=raw_from, sync_edges=sync_edges, raw_max_seconds=raw_max_seconds, dandiset=dandiset, bombcell_folders=bombcell_folders, behavior_lines=behavior_lines, companions=companions)
 
 
 def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, metadata=None, probe_clock=PROBE_CLOCK, iteration_time=ITERATION_TIME, allow_virmen_borrowed=False,
-                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None):
+                    raw_bands=RAW_BANDS, raw_from=None, sync_edges=True, raw_max_seconds=None, dandiset=None, sync_timestamps=None, *, bombcell_folders=None, behavior_lines=None, companions=None):
     """What `convert` does, writing exactly `path` (its folder must exist), with the report beside it as `<stem>.report.json`.
 
     `sync_timestamps`, per-iteration times computed elsewhere (such as the DB's), are checked against the iteration
@@ -105,7 +105,8 @@ def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, me
     raw_bands = tuple(raw_bands or ())
     raw = dict(bands=raw_bands, raw_folder=raw_from, sync_edges=sync_edges, max_seconds=raw_max_seconds) if raw_bands or sync_edges else None
     raw_notes = {}
-    prepared = write_ephys_nwbfile(sync, sorter_folders, path, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders)
+    companion_notes = {}
+    prepared = write_ephys_nwbfile(sync, sorter_folders, path, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes)
     checked = verify_ephys(sync, prepared, path)
     if raw is not None:
         checked["raw"] = verify_raw_ephys(path, sync, {probe.name: probe.electrodes.rows for probe, _ in prepared}, **raw)
@@ -114,6 +115,8 @@ def convert_to_file(log, raw_folder, path, sorter_folders, session_date=None, me
         report["sync_timestamps"] = agreement
     report["verified"] = checked
     report["raw"] = raw_notes
+    if companion_notes:
+        report["companions"] = companion_notes
     _write_report(path, report)
     if dandiset is not None:
         organize_and_validate(path, dandiset, _kind(raw_bands), report)
@@ -216,10 +219,27 @@ def session_parser():
     parser.add_argument("--no-sync-edges", action="store_true", help="Leave out the table of every sync-line edge.")
     parser.add_argument("--dandiset", type=Path, help="Also name the file for DANDI under this folder and run dandi validate on it; a file dandi rejects is an error.")
     parser.add_argument("--bombcell", type=_probe_folder, action="append", default=[], help="imec<N>=<Bombcell folder>, when automatic discovery is ambiguous.")
-    parser.add_argument("--line-source", choices=LINE_SOURCES, help="Where the trial and iteration pulses are: the digital word, or a OneBox's analog inputs. Default: analog for a OneBox that saves no digital word, else digital (as U19 chooses).")
+    parser.add_argument("--line-source", choices=LINE_SOURCES, help="Where the trial and iteration pulses are: the digital word, or the analog (XA) inputs of a OneBox or NIDQ. Default: analog for a OneBox that saves no digital word, else digital (as U19 chooses); a NIDQ wired like Ryan Cho's Rig1 needs analog.")
     parser.add_argument("--line-channels", type=int, nargs=2, metavar=("TRIAL", "ITERATION"), help="The trial and iteration channels: bits of digital word 0, or saved XA indices for analog. Default 1 2 (NIDQ bits, or OneBox XA1/XA2); a digital OneBox takes the busier of bits 0 and 1 as iteration.")
-    parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of the OneBox's obAiRangeMax.")
+    parser.add_argument("--laser-channel", type=int, help="XA input of the sync file carrying the laser command gate (3 on Ryan Cho's rigs); writes intervals/laser_pulses.")
+    parser.add_argument("--laser-threshold-volts", type=float, help="Laser gate threshold in volts. Default halfway between the input's 1st percentile and maximum.")
+    parser.add_argument("--laser-ttls", type=Path, help="Ryan's laserTTLs.mat, checked against the baseline laser pulses.")
+    parser.add_argument("--glmhmm", type=Path, help="Ryan's per-session glmhmm.mat: GLM-HMM state and posteriors as trial columns.")
+    parser.add_argument("--glmhmm-fit-input", type=Path, help="The fit's lg_*_forGLMHMM_v7.mat, to check the trial join by choices.")
+    parser.add_argument("--legacy-spikebehav", type=Path, help="Ryan's SpikeBehavTSs.mat: his iteration times as the legacy_itertime column.")
+    parser.add_argument("--legacy-sync-data", type=Path, help="Ryan's sync_data.mat: each iteration's first sample as the legacy_sync_data_sample column.")
+    parser.add_argument("--ttl-threshold-volts", type=float, help="Analog TTL threshold in volts. Default half of obAiRangeMax (OneBox) or niAiRangeMax (NIDQ).")
     return parser
+
+
+def companions_of_arguments(arguments):
+    """The Companions the command line named, or None."""
+    from .companions import companions_of
+
+    fields = dict(laser_channel=arguments.laser_channel, laser_threshold_volts=arguments.laser_threshold_volts, laser_ttls=arguments.laser_ttls, glmhmm=arguments.glmhmm,
+                  glmhmm_fit_input=arguments.glmhmm_fit_input, legacy_spikebehav=arguments.legacy_spikebehav, legacy_sync_data=arguments.legacy_sync_data)
+    found = companions_of(**fields)
+    return found if found else None
 
 
 def behavior_lines_of(arguments):
@@ -235,7 +255,7 @@ def main():
         return main_units_only(sys.argv[1:])
     arguments = session_parser().parse_args()
     print(convert(arguments.log, arguments.raw_folder, arguments.output, dict(arguments.sorted), session_date=arguments.date, name=arguments.name, probe_clock=arguments.probe_clock, iteration_time=arguments.iteration_time, allow_virmen_borrowed=arguments.allow_virmen_borrowed,
-                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell), behavior_lines=behavior_lines_of(arguments)))
+                  raw_bands=arguments.raw_bands, raw_from=arguments.raw_from, sync_edges=not arguments.no_sync_edges, raw_max_seconds=arguments.raw_max_seconds, dandiset=arguments.dandiset, bombcell_folders=dict(arguments.bombcell), behavior_lines=behavior_lines_of(arguments), companions=companions_of_arguments(arguments)))
 
 
 if __name__ == "__main__":

@@ -136,10 +136,57 @@ def rising_edges(line):
     return np.flatnonzero(line[1:] > line[:-1]) + 1
 
 
+def analog_channel(stream, index):
+    """Index of the saved channel holding analog input XA<index> of a NIDQ or OneBox file."""
+    if stream.kind == "nidq":
+        key = "snsMnMaXaDw"
+        mn, ma, xa, _ = counts(stream.meta, key)
+        first = mn + ma
+    elif stream.kind == "obx":
+        key = "snsXaDwSy"
+        xa, first = counts(stream.meta, key)[0], 0
+    else:
+        raise SpikeGLXError(f"{stream.bin_path}: a {stream.kind} file has no XA inputs")
+    if not 0 <= index < xa:
+        raise SpikeGLXError(f"{stream.bin_path}: no XA{index}; the file saves {xa} analog inputs ({key}={stream.meta[key]})")
+    return first + index
+
+
+def analog_range(stream):
+    """(range maximum in volts, the int16 count it reads as, and the meta key) of a NIDQ's or OneBox's analog inputs."""
+    prefix = {"nidq": "ni", "obx": "ob"}.get(stream.kind)
+    if prefix is None:
+        raise SpikeGLXError(f"{stream.bin_path}: a {stream.kind} file has no XA inputs")
+    return float(stream.meta[f"{prefix}AiRangeMax"]), float(stream.meta.get(f"{prefix}MaxInt", 32768)), f"{prefix}AiRangeMax"
+
+
+def nidq_analog_sync(stream):
+    """(XA index, threshold in int16 counts) of a NIDQ whose sync wave is on an analog input; None if it's on a digital line.
+
+    SpikeGLX thresholds that input at `syncNiThresh` volts; so does this. `syncNiChan` counts the acquired analog inputs
+    (MN, MA, then XA); only files that save every channel and no MN or MA input are read, where it is the XA index itself.
+    """
+    if stream.meta.get("syncNiChanType", "0") == "0":
+        return None
+    mn, ma, _, _ = counts(stream.meta, "snsMnMaXaDw")
+    subset = stream.meta.get("snsSaveChanSubset", "all")
+    if subset != "all":
+        raise SpikeGLXError(f"{stream.bin_path}: the sync wave is on an analog input, and the file has a saved channel subset (snsSaveChanSubset={subset}), so which saved channel holds it isn't known")
+    if mn or ma:
+        raise SpikeGLXError(f"{stream.bin_path}: the sync wave is on an analog input, and the file saves multiplexed MN/MA inputs (snsMnMaXaDw={stream.meta['snsMnMaXaDw']}), so syncNiChan={stream.meta.get('syncNiChan')} isn't read")
+    index = int(stream.meta.get("syncNiChan", "0"))
+    analog_channel(stream, index)
+    range_max, max_int, key = analog_range(stream)
+    volts = float(stream.meta.get("syncNiThresh", range_max / 2))
+    if not 0 < volts < range_max:
+        raise SpikeGLXError(f"{stream.bin_path}: syncNiThresh={volts} V; an analog threshold must be between 0 and {key} ({range_max} V)")
+    return index, volts * max_int / range_max
+
+
 def sync_line_of_nidq(stream):
-    """(channel, bit) carrying the sync wave in a NIDQ file, as its meta says."""
+    """(channel, bit) carrying the sync wave in a NIDQ file, as its meta says. For one on an analog input, see nidq_analog_sync."""
     if stream.meta.get("syncNiChanType", "0") != "0":
-        raise SpikeGLXError(f"{stream.bin_path}: the sync wave is on an analog channel (syncNiChanType={stream.meta['syncNiChanType']}), which this converter doesn't read")
+        raise SpikeGLXError(f"{stream.bin_path}: the sync wave is on an analog input (syncNiChanType={stream.meta['syncNiChanType']}), not a digital line: read it with nidq_analog_sync")
     line = int(stream.meta.get("syncNiChan", "0"))
     word, line = divmod(line, 16)
     return digital_channel(stream, word), line
@@ -149,9 +196,12 @@ def sync_edges(stream, windows=None):
     """Rising edges of the 1 Hz sync wave, as sample indices into the file.
 
     `windows` is a list of (start, stop) samples to read; None reads the whole channel. NIDQ files read the line their
-    meta names; imec and OneBox files read bit 6 of the SY word.
+    meta names (a digital line, or an analog input over syncNiThresh); imec and OneBox files read bit 6 of the SY word.
     """
-    if stream.kind == "nidq":
+    analog = nidq_analog_sync(stream) if stream.kind == "nidq" else None
+    if analog is not None:
+        channel, threshold = analog_channel(stream, analog[0]), analog[1]
+    elif stream.kind == "nidq":
         channel, line = sync_line_of_nidq(stream)
     else:
         channel, line = sync_channel(stream), SY_SYNC_BIT
@@ -159,9 +209,9 @@ def sync_edges(stream, windows=None):
         windows = [(0, stream.n_samples)]
     edges = []
     for start, stop in windows:
-        word = read_channel(stream, channel, start, stop)
-        found = rising_edges(bit(word, line)) + start
-        edges.append(found)
+        values = read_channel(stream, channel, start, stop)
+        high = np.greater(values, threshold) if analog is not None else bit(values, line)
+        edges.append(rising_edges(high) + start)
     edges = np.unique(np.concatenate(edges)) if edges else np.zeros(0, dtype=np.int64)
     return edges.astype(np.int64)
 

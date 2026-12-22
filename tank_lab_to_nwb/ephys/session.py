@@ -103,10 +103,11 @@ def read_sync_word(stream, word=0):
 class BehaviorLines:
     """Where the sync file carries ViRMEn's trial and iteration pulses. Each None is chosen as U19 chooses it.
 
-    `source` is "digital" (bits of digital word 0) or "analog" (OneBox XA inputs, thresholded). By default a OneBox that
-    saves no digital word is analog, everything else digital. `channels` is (trial, iteration): bits of the word for
-    digital, saved XA indices for analog (default XA1, XA2). `threshold_volts` is the analog TTL threshold (default half
-    of obAiRangeMax).
+    `source` is "digital" (bits of digital word 0) or "analog" (XA inputs of a OneBox or NIDQ, thresholded). By default a
+    OneBox that saves no digital word is analog, everything else digital, as U19 chooses; a NIDQ is read analog only when
+    asked (Ryan Cho's Rig1 NIDQ has its TTLs on XA1 and XA2 and a silent digital word). `channels` is (trial,
+    iteration): bits of the word for digital, XA indices for analog (default XA1, XA2). `threshold_volts` is the analog
+    TTL threshold (default half of obAiRangeMax or niAiRangeMax).
     """
 
     source: str | None = None
@@ -134,10 +135,10 @@ class BehaviorLines:
 
 def _analog_counts(stream, lines):
     """The int16 count an analog TTL must exceed, and the volts it stands for."""
-    range_max, max_int = float(stream.meta["obAiRangeMax"]), float(stream.meta.get("obMaxInt", 32768))
+    range_max, max_int, key = sg.analog_range(stream)
     volts = range_max / 2 if lines.threshold_volts is None else float(lines.threshold_volts)
     if not 0 < volts < range_max:
-        raise sg.SpikeGLXError(f"{stream.bin_path}: an analog TTL threshold must be between 0 and obAiRangeMax ({range_max} V), not {volts} V")
+        raise sg.SpikeGLXError(f"{stream.bin_path}: an analog TTL threshold must be between 0 and {key} ({range_max} V), not {volts} V")
     return volts * max_int / range_max, volts
 
 
@@ -149,7 +150,7 @@ def read_behavior_lines(stream, lines=None):
     """
     lines = BehaviorLines.of(lines)
     if stream.kind == "nidq":
-        n_words = sg.counts(stream.meta, "snsMnMaXaDw")[3]
+        _, _, n_xa, n_words = sg.counts(stream.meta, "snsMnMaXaDw")
     elif stream.kind == "obx":
         n_xa, n_words, _ = sg.counts(stream.meta, "snsXaDwSy")
     else:
@@ -166,8 +167,6 @@ def read_behavior_lines(stream, lines=None):
         why.append("threshold asked for")
     why = "; ".join(why)
     if source == "analog":
-        if stream.kind != "obx":
-            raise sg.SpikeGLXError(f"{stream.bin_path}: analog behavior lines are read from OneBox files only, as U19 reads them")
         trial, iteration = lines.channels or ONEBOX_ANALOG_CHANNELS
         if max(trial, iteration) >= n_xa:
             raise sg.SpikeGLXError(f"{stream.bin_path}: no XA{max(trial, iteration)}; the file saves {n_xa} analog inputs ({key}={stream.meta[key]})")
@@ -193,7 +192,7 @@ def read_behavior_lines(stream, lines=None):
 
 
 def read_analog_channels(stream, channels):
-    """Saved XA channels of a OneBox file as int16, through SpikeInterface, checked against a direct read."""
+    """XA inputs (by XA index) of a OneBox or NIDQ file as int16, through SpikeInterface, checked against a direct read."""
     import spikeinterface.extractors as se
 
     stream_id = _neo_stream_id(stream)
@@ -210,7 +209,7 @@ def read_analog_channels(stream, channels):
         raise sg.SpikeGLXError(f"{stream.bin_path}: SpikeInterface returned the analog inputs as {traces.dtype}, not int16")
     for column, channel in zip(traces, channels, strict=True):
         for start in (0, max(0, stream.n_samples - CROSS_CHECK_SAMPLES)):
-            direct = sg.read_channel(stream, channel, start, start + CROSS_CHECK_SAMPLES)
+            direct = sg.read_channel(stream, sg.analog_channel(stream, channel), start, start + CROSS_CHECK_SAMPLES)
             if not np.array_equal(direct, column[start : start + direct.size]):
                 raise sg.SpikeGLXError(f"{stream.bin_path}: SpikeInterface's XA{channel} differs from the file's bytes near sample {start}")
     return traces
@@ -323,7 +322,7 @@ def build_session_sync(
     except (IndexError, ValueError) as error:
         n_pulses = pulses.get_idx_trial_start(trial_line)[0].size
         if n_pulses == 0:
-            why = f"the trial line ({lines['trial']}) has no pulse at all, so it carries no trial signal in this file: name the channels that do (behavior_lines, --line-channels), or the rig didn't record them"
+            why = f"the trial line ({lines['trial']}) has no pulse at all, so it carries no trial signal in this file: name the channels that do (behavior_lines, --line-channels; --line-source analog for TTLs on XA inputs, as on a NIDQ wired like Ryan Cho's Rig1), or the rig didn't record them"
         elif n_pulses < len(trials):
             why = f"the sync file has {n_pulses} trial pulses and the log {len(trials)} saved trials, so the log isn't the one this recording synced (or holds blocks the recording missed)"
         else:
@@ -385,9 +384,15 @@ def _clock_settings(session, stream, shift):
 
 
 def _nidq_sync_edges(stream, word):
-    """The NIDQ's sync edges, from the digital word already read, on the line its meta names."""
+    """The NIDQ's sync edges, on the line its meta names: from the digital word already read (None if the behavior lines
+    were analog), or from an analog input over syncNiThresh, as SpikeGLX itself thresholds it."""
+    analog = sg.nidq_analog_sync(stream)
+    if analog is not None:
+        index, threshold = analog
+        column = read_analog_channels(stream, (index,))[0]
+        return sg.rising_edges(np.greater(column, threshold)).astype(np.int64)
     channel, line = sg.sync_line_of_nidq(stream)
-    if channel != sg.digital_channel(stream, 0):
+    if word is None or channel != sg.digital_channel(stream, 0):
         word = read_sync_word(stream, word=channel - sg.digital_channel(stream, 0))
     return sg.rising_edges(sg.bit(word, line)).astype(np.int64)
 
