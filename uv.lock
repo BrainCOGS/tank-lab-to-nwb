@@ -3309,7 +3309,7 @@ requires-dist = [
     { name = "scipy" },
     { name = "spikeinterface", specifier = ">=0.102.1" },
     { name = "tifffile" },
-    { name = "u19-alignment", git = "https://github.com/BrainCOGS/U19-pipeline-python?subdirectory=packages%2Fu19-alignment&rev=144ce4a8972ae96d290ef82958f5e11fb926e3d6" },
+    { name = "u19-alignment", git = "https://github.com/BrainCOGS/U19-pipeline-python?subdirectory=packages%2Fu19-alignment&rev=e62f7cf0cc83f1afa68d0ace74b8060c13893bd0" },
 ]
 
 [package.metadata.requires-dev]
@@ -3504,7 +3504,7 @@ wheels = [
 [[package]]
 name = "u19-alignment"
 version = "0.1.0"
-source = { git = "https://github.com/BrainCOGS/U19-pipeline-python?subdirectory=packages%2Fu19-alignment&rev=144ce4a8972ae96d290ef82958f5e11fb926e3d6#144ce4a8972ae96d290ef82958f5e11fb926e3d6" }
+source = { git = "https://github.com/BrainCOGS/U19-pipeline-python?subdirectory=packages%2Fu19-alignment&rev=e62f7cf0cc83f1afa68d0ace74b8060c13893bd0#e62f7cf0cc83f1afa68d0ace74b8060c13893bd0" }
 dependencies = [
     { name = "numpy" },
 ]
