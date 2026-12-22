@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 
+from . import laser_power
 from .scanimage import _header_values
 
 GATING_THRESHOLD = -100.0
@@ -291,6 +292,7 @@ class NoTask:
     source: str = ""
     restarts: tuple = ()  # 0-based gated frames where its sequence started again (see deliver)
     restart_source: str = ""  # the record that confirms them
+    power: laser_power.LaserPower | None = None  # its own record: the power can differ from the task acquisition's
 
 
 _TRACES = (("Fluorescence", "F"), ("Neuropil", "Fneu"))
@@ -397,7 +399,7 @@ def _compare(reference, delivery, n_frames, prefix):
 class _Part:
     """The photostimulation of one acquisition: what is written, kept to verify against."""
 
-    def __init__(self, acquisition, frame_times, gating_means, suffix, targets, restarts=(), restart_source=""):
+    def __init__(self, acquisition, frame_times, gating_means, suffix, targets, restarts=(), restart_source="", power=None):
         self.acquisition, self.frame_times, self.suffix = acquisition, np.asarray(frame_times, dtype="float64"), suffix
         self.values, self.groups, self.plan = _header(acquisition)
         self.park = park_numbers(self.groups)
@@ -428,6 +430,12 @@ class _Part:
                 if header is None or not np.allclose(header, (targets.x_um[k], targets.y_um[k], targets.z_um[k]), rtol=0, atol=1e-3):
                     raise PhotostimError(f"{acquisition.files[0].name}: target {k + 1} is programmed at {header} um in the header, not at {(targets.x_um[k], targets.y_um[k], targets.z_um[k])}")
         self.targets = targets
+        self.power = power
+        if power is not None:
+            power.check([group.power_percent for group in self.groups if group.n_points == 1], self.restarts, acquisition.files[0].name)
+
+    def power_columns(self, percents):
+        return laser_power.no_record(percents) if self.power is None else self.power.columns(percents)
 
     def columns(self, reference=None):
         """Every table of this part, as {table name: {column: array}}, in the order written."""
@@ -465,6 +473,9 @@ class _Part:
         if reference is not None:
             shown["reference_gated"] = np.asarray(reference.gated, dtype=bool)[frames]
             shown["reference_target"] = np.asarray(reference.target, dtype="int32")[frames]
+        groups.update(self.power_columns(groups["power_percent"]))
+        if self.power is not None:
+            shown.update(self.power.presentation_columns(groups["power_percent"][self.delivery.stimulus - 1]))
         return {f"stimulus_groups{self.suffix}": groups, f"sequence{self.suffix}": sequence, f"photostim_presentations{self.suffix}": shown}
 
     def _unused(self):
@@ -486,6 +497,8 @@ class _Part:
                 (f"{prefix}.restart_source", self.restart_source, "The record that confirms the restarts."),
                 (f"{prefix}.conflicts_without_restarts", self.conflicts_without_restarts, "Gated frames that, without the restarts, would come fewer frames after the previous one than the sequence entries between them (impossible with one trigger per frame), or would have no entry left."),
             ]
+        if self.power is not None:
+            rows += self.power.rows(prefix)
         rows += [(f"{prefix}.setting.{key}", value, "Software tag value, as text.") for key, value in sorted(photostim_settings(self.acquisition.files[0].software).items())]
         if reference is not None:
             compared = _compare(reference, self.delivery, self.gating_means.size, f"{prefix}.reference")
@@ -505,8 +518,8 @@ class PhotostimSession:
     Pass it to convert_suite2p in `extras`. The acquisition must save channel 2, the gating signal.
     """
 
-    def __init__(self, targets=None, reference=None, calibration=None, notask=None, restarts=(), restart_source="", accept_reference_disagreement=False):
-        self.targets, self.reference, self.calibration, self.notask = targets, reference, calibration, notask
+    def __init__(self, targets=None, reference=None, power=None, notask=None, restarts=(), restart_source="", accept_reference_disagreement=False):
+        self.targets, self.reference, self.power, self.notask = targets, reference, power, notask
         self.restarts, self.restart_source = tuple(restarts), restart_source
         self.accept_reference_disagreement = accept_reference_disagreement
         self._written = {}
@@ -518,7 +531,7 @@ class PhotostimSession:
 
         if gating_means is None:
             raise PhotostimError("this acquisition has no channel 2 (gating) to time the stimulation with")
-        task = _Part(prepared.acquisition, prepared.frame_times, gating_means, "", self.targets, self.restarts, self.restart_source)
+        task = _Part(prepared.acquisition, prepared.frame_times, gating_means, "", self.targets, self.restarts, self.restart_source, self.power)
         self._parts = [task]
         module = nwb.create_processing_module("photostim", "Two-photon photostimulation: the ScanImage photostim groups and sequence, which target was stimulated on which frame, and the targets' ROIs.")
         device = nwb.create_device(name="PhotostimLaser", description=f"Photostimulation path: SLM point targets, power set by the Pockels cell ScanImage names 'Stim PC' (SI.hBeams.hBeams = {task.values.get('SI.hBeams.hBeams', 'not recorded')}).")
@@ -528,28 +541,18 @@ class PhotostimSession:
             description=f"Single-cell two-photon photostimulation through the imaging objective; one target per stimulus (processing/photostim/targets). excitation_lambda is SI.hSlmScan.wavelength from the ScanImage header, the wavelength the SLM was set for ({task.values.get('SI.hSlmScan.wavelength', 'not recorded')} m), not a measurement of the laser.",
             location="PLACEHOLDER: the brain area isn't recorded in these sources.",
         )
+        measured = self.power is not None and self.power.measured
         rows = [
             ("rule.gating", f"channel 2 page mean < {GATING_THRESHOLD:g}", "A frame is stimulated (gated) when the mean of its channel 2 page is below this (the red PMT is off; channel 2 records the photostim gating signal), as in the lab's load_tiffs.m."),
             ("rule.delivery", "k-th gated frame of an acquisition = k-th unparked sequence entry of that acquisition, counted again from the first entry after each restart", "Each trigger (at most one per frame) advances the sequence from its first entry; park entries stimulate nothing and leave no gating. The lab's preprocess_singlecellstim_*_step2.m use the same rule. A restart (the sequence stopped and started) begins a new pass; restarts are given with the record that confirms them (task.restarts, notask.restarts)."),
             ("rule.trigger_check", "frames between consecutive gated frames >= sequence entries between them", "With at most one trigger per frame, the entries assigned must fit the frames; an assignment that doesn't is refused, which is how a restart shows."),
             ("timing", "frame resolution", "A stimulus falls within its frame's interval [frame time, next frame time). Its time within the frame isn't recorded."),
-            ("not_recorded", "laser model, pulse rate and shape, measured power, spot size", "Nothing in the ScanImage headers or the lab's files records these. power_percent is ScanImage's beam setting."),
+            ("not_recorded", "laser model, pulse rate and shape, spot size" + ("" if measured else ", measured power"), "Not in the ScanImage headers, and not given to the converter. power_percent is ScanImage's beam setting."),
+            ("rule.power_mw", "power_percent * power out of the objective at 100% / 100", laser_power.MEANING),
         ]
         rows += task.provenance("task", self.reference, self.accept_reference_disagreement)
-        power = np.array([group.power_percent for group in task.groups])
-        if self.calibration is not None:
-            c = self.calibration
-            point = [group.power_percent for group in task.groups if group.n_points == 1]
-            expected = 100 * c["pow_target_mw"] / c["pow_out_objective_mw"]
-            rows += [
-                ("calibration.pow_target_mw", c["pow_target_mw"], "Intended power per target at the reference depth, mW, from the lab's rig script."),
-                ("calibration.pow_out_objective_mw", c["pow_out_objective_mw"], "Power out of the objective at full stim beam power, mW, as written in the rig script (marked there to be remeasured each day)."),
-                ("calibration.source", c["source"], "Where these two values are."),
-                ("calibration.pow_target_consistent", bool(point) and bool(np.isclose(min(point), expected, rtol=1e-6)), "Whether the lowest target power_percent in the header equals 100 * pow_target_mw / pow_out_objective_mw, the rig script's formula."),
-            ]
         tables = task.columns(self.reference)
         groups = tables["stimulus_groups"]
-        groups["nominal_power_mw"] = power * (self.calibration["pow_out_objective_mw"] / 100 if self.calibration else np.nan)
         target_table = None
         if self.targets is not None:
             target_table = self._add_targets(nwb, module, task)
@@ -589,7 +592,7 @@ class PhotostimSession:
             "header_z_um": np.array([by_number[k + 1].z_um for k in range(n)]),
             "power_percent": np.array([by_number[k + 1].power_percent for k in range(n)]),
             "duration_s": np.array([by_number[k + 1].duration_s for k in range(n)]),
-            "nominal_power_mw": np.array([by_number[k + 1].power_percent for k in range(n)]) * (self.calibration["pow_out_objective_mw"] / 100 if self.calibration else np.nan),
+            **task.power_columns([by_number[k + 1].power_percent for k in range(n)]),
             "imaging_day_target": np.asarray(t.selection_index, dtype="int32"),
             "imaging_day_plane": np.asarray(t.selection_plane, dtype="int32"),
             "imaging_day_roi": np.asarray(t.selection_roi, dtype="int32"),
@@ -647,7 +650,7 @@ class PhotostimSession:
         if dark.gating_offsets is None:
             raise PhotostimError("the no-task acquisition has no channel 2 (gating)")
         means = read_gating_means(dark, np.arange(dark.frames["timestamp"].size))
-        part = _Part(dark, times, means, "_notask", self.targets, notask.restarts, notask.restart_source)
+        part = _Part(dark, times, means, "_notask", self.targets, notask.restarts, notask.restart_source, notask.power)
         self._parts.append(part)
         ophys = nwb.processing["ophys"]
         frames = dark.frames
@@ -856,7 +859,7 @@ _DESCRIPTIONS = {
     "repetitions": "Repetitions of the point stimulus per trigger.",
     "pause_s": "Pause stimuli before the point (galvo travel), seconds.",
     "park_s": "Park stimuli, seconds.",
-    "nominal_power_mw": "power_percent times the rig script's power out of the objective at full power, divided by 100: a nominal mW, not a measurement. NaN when no such value was given.",
+    **laser_power.DESCRIPTIONS,
     "sequence": "SI.hPhotostim.sequenceSelectedStimuli from the Software tag, one entry per photostim trigger (one per frame), and the frame that delivered each.",
     "stimulus": "Photostim group number (row number + 1 of stimulus_groups).",
     "park": "Whether the entry names a group that stimulates nothing.",
