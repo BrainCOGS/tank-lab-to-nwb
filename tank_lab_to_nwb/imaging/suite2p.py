@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 import numpy as np
 
 from ..corrections import Correction, record_corrections
+from ..npy import load_npy
 from ..virmen.coerce import coerce
 from .scanimage import _FILE_NAME, _SPLIT_NAME, SPLIT_SOURCE
 
@@ -26,7 +27,7 @@ SETTINGS_ARRAY_LIMIT = 1000
 
 
 def _npy(folder, name):
-    value = np.load(folder / f"{name}.npy", allow_pickle=True)
+    value = load_npy(folder / f"{name}.npy")
     return value.item() if value.shape == () else value
 
 
@@ -922,7 +923,7 @@ def verify_suite2p(prepared, output, root, tiffs, companion=None, mapping=None, 
                 stat, cells = meta["stat"], None
             else:
                 meta = read_plane(folder)
-                stat = np.load(folder / "stat.npy", allow_pickle=True)
+                stat = load_npy(folder / "stat.npy")
                 cells = np.load(folder / "iscell.npy")
             segmentation = ophys[f"ImageSegmentation/PlaneSegmentation{suffix}"]
             link = getattr(segmentation.get("imaging_plane", getlink=True), "path", None)

@@ -606,6 +606,15 @@ class TestMetadata:
         pulse = _normalize(log).animal["pulseDelayStim"]
         assert pulse[0] == 28.0 and np.isnan(pulse[1])
 
+    @pytest.mark.parametrize("value", ["", np.zeros((0, 0))])
+    def test_an_empty_pulse_is_left_out(self, value):
+        # An animal without photostimulation: the U19 website's first real ephys log had an empty value here.
+        log = make_log()
+        log["animal"]["pulseDelayStim"] = value
+        session = _normalize(log)
+        assert "pulseDelayStim" not in session.animal
+        assert "log.animal.pulseDelayStim" in session.coverage.omitted
+
     @pytest.mark.parametrize("value", ["", scalar(1)])
     def test_unset_software_params_write_nothing(self, value):
         log = make_log()

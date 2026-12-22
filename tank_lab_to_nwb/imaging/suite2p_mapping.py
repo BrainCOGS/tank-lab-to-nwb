@@ -7,6 +7,8 @@ CUDA interpolation are measured, never treated as permission for trace round-tri
 import numpy as np
 from scipy.ndimage import map_coordinates
 
+from ..npy import load_npy
+
 
 def reconstruct_frame(raw, registration, settings, index):
     """Apply saved shifts to a TIFF page; Suite2p uint16 divides by two, int16 does not."""
@@ -117,7 +119,7 @@ def prove_plane(acquisition, plane, base):
 
     field, folder, meta = plane.field, plane.folder, plane.meta
     reg, settings, allow_overlap = meta["reg_outputs"], meta["registration"], meta["allow_overlap"]
-    stat = np.load(folder / "stat.npy", allow_pickle=True)
+    stat = load_npy(folder / "stat.npy")
     traces = np.load(folder / "F.npy", mmap_mode="r")
     count = field.frame_indices.size
     if not (folder / "data.bin").exists():
