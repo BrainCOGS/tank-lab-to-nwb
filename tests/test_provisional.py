@@ -445,8 +445,7 @@ def test_a_correction_of_the_log_and_one_of_the_images_share_the_notes(tmp_path,
     notes, table = _notes(output)
     assert "numTrials" in notes and ("Companion to the raw TIFF" if kind == "suite2p" else "no imaging data") in notes
     assert ("mask weights" in notes) == (kind == "suite2p")
-    assert [status.split(":")[0].split(" ")[0] for status in table["status"]] == ["accepted", "provisional"][: len(table)]
-    assert len(table) == (2 if kind == "suite2p" else 1)
+    assert table["status"].tolist() == ["provisional"] * (2 if kind == "suite2p" else 1)
 
 
 def test_rounding_past_float32s_precision_is_refused(tmp_path, log, tiffs, run, monkeypatch):
