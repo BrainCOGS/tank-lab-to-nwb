@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tank_lab_to_nwb.virmen.coerce import LossyConversionError
-from tank_lab_to_nwb.virmen.loader import Enum
+from tank_lab_to_nwb.virmen.loader import Enum, FunctionHandle
 from tank_lab_to_nwb.virmen.session import ConversionError, derived_num_trials, normalize_log
 from tests.synthetic_log import L, NIL, R, lr_cell, make_block, make_log, make_maze, make_trial, make_version, port_cell, ports, scalar, single
 
@@ -384,22 +384,28 @@ class TestAllEmptyRaggedColumns:
 
 
 class TestLicks:
+    @staticmethod
+    def _events(trials):
+        log = make_log([make_block(trials)])
+        log["version"]["code"] = FunctionHandle("LSTT_Active_TrialStructure_EF")
+        return log
+
     def test_two_row_licks_split(self):
         licks = np.array([[10, 20], [1, 2]], dtype="float32")
-        session = _normalize(make_log([make_block(make_trial(licks=licks))]))
+        session = _normalize(self._events(make_trial(licks=licks)))
         assert _column(session.trials, "licks_iteration").data.tolist() == [10, 20]
         assert _column(session.trials, "licks_value").data.dtype == np.int32
 
     def test_all_nan_two_row_array_means_no_licks(self):
         trials = [make_trial(licks=np.full((2, 1), np.nan, dtype="float32")),
                   make_trial(start=9.0, licks=np.array([[5.0], [1.0]], dtype="float32"))]
-        column = _column(_normalize(make_log([make_block(trials)])).trials, "licks_iteration")
+        column = _column(_normalize(self._events(trials)).trials, "licks_iteration")
         assert column.data.tolist() == [5] and column.index.tolist() == [0, 1]
 
     def test_partly_nan_two_row_array_fails(self):
         licks = np.array([[5.0, np.nan], [1.0, np.nan]], dtype="float32")
         with pytest.raises(ConversionError, match="licks"):
-            _normalize(make_log([make_block(make_trial(licks=licks))]))
+            _normalize(self._events(make_trial(licks=licks)))
 
     def test_doorstop_preallocated_array_is_dropped_and_reported(self):
         session = _normalize(make_log([make_block(make_trial(licks=np.full((60000, 1), np.nan, dtype="float32")))]))
@@ -410,7 +416,7 @@ class TestLicks:
         licks = np.full((60000, 1), np.nan, dtype="float32")
         licks[7] = 1.0
         with pytest.raises(ConversionError, match="licks"):
-            _normalize(make_log([make_block(make_trial(licks=licks))]))
+            _normalize(_doorstop_log([make_block(make_trial(licks=licks))]))
 
     def test_all_nan_counter_licks_leave_the_column_out_and_are_reported(self):
         session = _normalize(make_log([make_block(make_trial(counter_licks=np.full((2, 1), np.nan, dtype="float32")))]))
@@ -427,7 +433,7 @@ def _licks(*values):
 
 class TestStatePorts:
     def _session(self, *trials):
-        return _normalize(make_log([make_block([make_trial(start=1.0 + 9 * k, **trial) for k, trial in enumerate(trials)])]))
+        return _normalize(TestLicks._events([make_trial(start=1.0 + 9 * k, **trial) for k, trial in enumerate(trials)]))
 
     def test_one_bool_reading_per_lick_shares_the_licks_index(self):
         session = self._session(
@@ -964,10 +970,34 @@ def _doorstop_trials(columns=2, lengths=((4, 7), (3, 6), (6, 8))):
     return trials, [row for part in truth for row in part]
 
 
+def _doorstop_log(blocks):
+    log = make_log(blocks)
+    log["version"]["code"] = FunctionHandle("doorstop_track")
+    log["version"]["rig"]["rig"] = "185F-Rig1"
+    return log
+
+
+def test_two_doorstop_readings_stay_two_iterations():
+    trials, _ = _doorstop_trials(columns=1, lengths=((3, 3),))
+    trials[0]["licks"][:, 0] = [1, 0]
+    session = _normalize(_doorstop_log([make_block(trials)]))
+    assert _series(session, "LickState").data.tolist() == [1, 0]
+    assert "licks_iteration" not in _names(session.trials)
+
+
+def test_licks_without_layout_evidence_stay_raw():
+    trial = make_trial(licks=np.array([[1.0], [0.0]]))
+    session = _normalize(make_log([make_block(trial)]))
+    assert "licks_iteration" not in _names(session.trials)
+    key, value, _ = next(row for row in session.settings if row[0].endswith(".licks"))
+    assert key == "log.block(1).trial(1).licks" and json.loads(value) == [[1.0], [0.0]]
+    assert "layout" in session.coverage.omitted["log.block.trial.licks"]
+
+
 @pytest.mark.parametrize("columns", [1, 2])
 def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
     trials, truth = _doorstop_trials(columns)
-    session = _normalize(make_log([make_block(trials)]))
+    session = _normalize(_doorstop_log([make_block(trials)]))
     series = _series(session, "LickState")
     block = _series(session, "position").timestamps[0]  # the first trial starts at 0 on the block's clock
     starts = [block + np.asarray(t["start"]).item() for t in trials]
@@ -979,7 +1009,7 @@ def test_doorstop_lick_states_go_to_the_iteration_that_read_them(columns):
 def test_doorstop_licks_after_a_restart_carry_nothing_over():
     trials, _ = _doorstop_trials()
     trials[1]["licks"] = trials[1]["licks"][1:3]  # only its own iterations, 1 and 2
-    session = _normalize(make_log([make_block(trials[:1]), make_block(trials[1:2])]))
+    session = _normalize(_doorstop_log([make_block(trials[:1]), make_block(trials[1:2])]))
     assert _series(session, "LickState").data.size == 3 + 2
 
 
@@ -994,7 +1024,7 @@ def test_doorstop_licks_that_break_the_layout_are_refused(change):
     else:
         trials[1]["licks"] = np.concatenate([licks, licks[-1:]])
     with pytest.raises(ConversionError, match="licks: row 1"):
-        _normalize(make_log([make_block(trials)]))
+        _normalize(_doorstop_log([make_block(trials)]))
 
 
 class TestNumTrialsOfALogWithoutIt:

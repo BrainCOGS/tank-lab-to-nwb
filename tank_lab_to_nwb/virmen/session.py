@@ -729,8 +729,6 @@ class _Normalizer:
         path = TRIAL + "licks"
         cells = [trial.get("licks", ABSENT) for trial in rows]
         filled = [isinstance(c, np.ndarray) and c.ndim == 2 and c.size > 0 and c.dtype.kind in "fiub" and not np.isnan(c).all() for c in cells]
-        if not any(ok and cell.shape[0] != 2 for ok, cell in zip(filled, cells)):
-            return {}
         found = {}
         previous = own_before = 0  # the previous trial's logged iterations, and how many its own array held
         for row, (trial, cell, ok) in enumerate(zip(rows, cells, filled)):
@@ -764,9 +762,34 @@ class _Normalizer:
             and (table.shape[1] in (4, 7) or (table.shape[1] == 8 and _is_empty(trial.get("pairNum", ABSENT))))
         )
 
+    def _lick_layout(self, rows):
+        versions = records(self.log["version"])
+        codes = [encode_setting(version.get("code")).lower() for version in versions]
+        doorstop_codes = {"doorstop_track", "doorstop_track_bigvr", "doorstop_track_v2"}
+        if all(code in doorstop_codes for code in codes) and all(
+            str(version.get("rig", {}).get("rig", "")).lower() == "185f-rig1" for version in versions
+        ):
+            return "doorstop"
+        if not any(code in doorstop_codes for code in codes) and (
+            all("lstt" in code for code in codes) or any("state_ports" in row or "counter_licks" in row for row in rows)
+        ):
+            return "events"
+        return "unknown"
+
     def _trial_columns(self, trials, rows, offsets):
-        self._lick_states = self._doorstop_licks(rows)
+        layout = self._lick_layout(rows)
+        self._lick_states = self._doorstop_licks(rows) if layout == "doorstop" else {}
         special = {TRIAL + "start"}
+        path = TRIAL + "licks"
+        if layout == "unknown" and any(
+            _has_content(cell) and not (
+                isinstance(cell, np.ndarray) and cell.dtype.kind == "f" and np.isnan(cell).all()
+            )
+            for cell in (row.get("licks", ABSENT) for row in rows)
+        ):
+            special.add(path)
+            self._unregistered_settings(path, TRIAL, rows, "licks")
+            self.coverage.omitted[path] = "The logged task and rig do not identify the lick layout. Raw readings are in settings."
         self._legacy_stimulus = any(self._legacy_stimulus_table(trial) for trial in rows)
         if self._legacy_stimulus and any(_is_empty(trial.get("pairNum", ABSENT)) for trial in rows):
             special.add(TRIAL + "pairNum")
