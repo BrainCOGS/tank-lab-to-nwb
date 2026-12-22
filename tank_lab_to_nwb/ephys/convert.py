@@ -381,8 +381,11 @@ def _add_ecephys_tables(nwbfile, sync, prepared):
         module.add(_rows_table(f"sorting_{probe.name}", f"What sorted {probe.name}, from which input, and which files were read.", sorting_rows(probe, how)))
 
 
-def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None):
+def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
     """The NWB file for behavior with sorted units, ready to write.
+
+    `companions` (a companions.Companions) adds the laser gate, GLM-HMM states and legacy timing it names; what they
+    found goes into the `companion_notes` dict, if given.
 
     `raw` adds raw SpikeGLX data on the same clock and electrode rows: a dict of `raw.add_raw_ephys` options (`bands`,
     `raw_folder`, `sync_edges`, `max_seconds`); None adds nothing. What it added goes into the `raw_notes` dict, if given.
@@ -397,6 +400,12 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     prepared = prepare_units(nwbfile, sync, sorter_folders, bombcell_folders)
     add_units(nwbfile, prepared)
     _add_ecephys_tables(nwbfile, sync, prepared)
+    if companions:
+        from .companions import add_companions
+
+        notes = add_companions(nwbfile, sync, companions)
+        if companion_notes is not None:
+            companion_notes.update(notes)
     if raw is not None:
         from .raw import add_raw_ephys
 
@@ -407,8 +416,8 @@ def build_ephys_nwbfile(sync, sorter_folders, metadata=None, raw=None, raw_notes
     return nwbfile, prepared
 
 
-def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None):
-    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders)
+def write_ephys_nwbfile(sync, sorter_folders, nwbfile_path, metadata=None, raw=None, raw_notes=None, *, bombcell_folders=None, companions=None, companion_notes=None):
+    nwbfile, prepared = build_ephys_nwbfile(sync, sorter_folders, metadata, raw=raw, raw_notes=raw_notes, bombcell_folders=bombcell_folders, companions=companions, companion_notes=companion_notes)
     with NWBHDF5IO(str(nwbfile_path), "w") as io:
         io.write(nwbfile)
     return prepared
