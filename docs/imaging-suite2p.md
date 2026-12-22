@@ -86,6 +86,13 @@ Current reconstruction deliberately refuses bidiphase correction, two-pass regis
 nonrigid grids with only one block on an axis. Empty planes, missing files, frame-count mismatches and invalid masks
 also stop conversion. Zero-ROI planes retain an empty segmentation and their source arrays without inventing traces.
 
+## A run over several acquisitions
+
+Suite2p can read the TIFFs of several acquisitions in one run. When the given TIFFs are one unbroken stretch of its file list and
+every other file has another acquisition's name, the converter keeps only this acquisition's frames of the traces and registration
+series. The frame mapping above is run on that stretch, so a wrong offset stops the conversion. ROIs, classification and summary
+images come from the whole run. The file's notes name the other TIFFs, and the archived source files are uncut.
+
 ## NWB representation and inventory
 
 `processing/ophys` contains one `PlaneSegmentation` linked to one `ImagingPlane` per plane, all ROIs in source order,

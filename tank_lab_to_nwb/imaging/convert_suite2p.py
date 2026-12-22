@@ -20,12 +20,12 @@ import h5py
 
 from ..corrections import read_corrections
 from .convert import NoBehaviorPacketsError, conversion_report
-from .convert_session import _expand
+from .convert_session import _expand, add_packet_range
 from .suite2p import _mat_source, _relative, _roots, _sources, convert_suite2p, resolve_suite2p_source, source_base
 from .suite2p_artifacts import artifact_inventory, verify_combined
 
 
-def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=(), trim_masks=False):
+def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=False, extras=(), trim_masks=False, packet_range=None):
     """Write and verify, then report source inventory and measured alignment beside NWB.
 
     `extras` add more to the file, such as photostim.PhotostimSession; see build_suite2p_nwbfile.
@@ -46,7 +46,7 @@ def convert(log, root, output, tiffs, raw_nwb=None, extra=(), allow_incomplete=F
     path = staging / "suite2p.nwb"
     base = source_base(roots)
     combined = {_relative(folder, base) if len(roots) > 1 else ".": verify_combined(folder) for folder in roots}
-    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras, trim_masks=trim_masks)
+    prepared = convert_suite2p(log, tiffs, source, path, raw_nwb=raw_nwb, allow_incomplete=allow_incomplete, extras=extras, trim_masks=trim_masks, packet_range=packet_range)
     with h5py.File(path) as f:
         corrections = read_corrections(f)
         evidence = (
@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--raw-nwb", type=Path, help="The raw TIFF NWB file of this acquisition, to check and record.")
     parser.add_argument("--allow-incomplete", action="store_true", help="Convert TIFFs that can't be shown to be the whole acquisition, such as split copies without ScanImage settings, and record that.")
     parser.add_argument("--trim-masks", action="store_true", help="PROVISIONAL: drop a suite2pout.mat's mask pixels outside the image instead of refusing them, and record it.")
+    add_packet_range(parser)
     args = parser.parse_args()
     try:
         path = convert(
@@ -109,6 +110,7 @@ def main():
             extra=args.extra_suite2p,
             allow_incomplete=args.allow_incomplete,
             trim_masks=args.trim_masks,
+            packet_range=args.packets,
         )
     except NoBehaviorPacketsError as error:
         parser.exit(2, f"{error}\n")

@@ -22,7 +22,9 @@ def reconstruct_frame(raw, registration, settings, index):
     if not settings.get("nonrigid", False):
         return frame
     rows, cols = raw.shape
-    by, bx = settings["block_size"]
+    by, bx = (int(size) for size in settings["block_size"])  # some runs saved it as floats
+    if [by, bx] != list(settings["block_size"]):
+        raise ValueError(f"Mapping reconstruction needs a whole block_size, not {settings['block_size']}")
     ny = 1 if by >= rows else int(np.ceil(1.5 * rows / by))
     nx = 1 if bx >= cols else int(np.ceil(1.5 * cols / bx))
     ys = np.linspace(0, rows - min(rows, by), ny).astype(int) + min(rows, by) // 2
@@ -121,13 +123,14 @@ def prove_plane(acquisition, plane, base):
     reg, settings, allow_overlap = meta["reg_outputs"], meta["registration"], meta["allow_overlap"]
     stat = load_npy(folder / "stat.npy")
     traces = np.load(folder / "F.npy", mmap_mode="r")
-    count = field.frame_indices.size
+    count, total = field.frame_indices.size, plane.run_frames or field.frame_indices.size
     if not (folder / "data.bin").exists():
         raise ValueError(f"{field.label}: no registered movie, data.bin, in {folder}, so its frame order can't be proven. Suite2p keeps it unless delete_bin is set, sometimes on a separate fast disk; put it in the plane folder")
-    expected_bytes = count * field.shape[0] * field.shape[1] * 2
+    expected_bytes = total * field.shape[0] * field.shape[1] * 2
     if (folder / "data.bin").stat().st_size != expected_bytes:
         raise ValueError(f"{field.label}: registered movie frame count differs")
-    movie = np.memmap(folder / "data.bin", mode="r", dtype="int16", shape=(count, *field.shape))
+    movie = np.memmap(folder / "data.bin", mode="r", dtype="int16", shape=(total, *field.shape))[plane.start : plane.start + count]
+    traces = traces[:, plane.start : plane.start + count]
     evidence = []
     for i in sample_positions(field):
         errors = {}

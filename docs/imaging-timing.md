@@ -160,6 +160,11 @@ A layout that doesn't divide evenly, a ROI on no plane, a plane with no ROI, a R
 off stops with an error. Suite2p output from a multi-ROI session is converted per field; see
 [imaging-suite2p.md](imaging-suite2p.md#multi-roi-sessions).
 
+## An acquisition without Suite2p results
+
+`python -m tank_lab_to_nwb.imaging.convert_timing LOG.mat OUTPUT.nwb TIFF [TIFF ...]` writes the behavior and every frame's time,
+plane and labels, with no pixels. The alignment, its quality check and the read-back are the same as for the other two files.
+
 ## Files for one session
 
 A session's raw and processed files are separate NWB files in one dandiset, told apart by name:
@@ -168,3 +173,11 @@ A session's raw and processed files are separate NWB files in one dandiset, told
 ScanImage record in `processing/ophys`: `scanimage.epoch` in `scanimage_alignment`, the TIFF names and frame counts in
 `scanimage_files`, and every frame's number and time in `scanimage_frames`. Comparing those tells whether two files come
 from one acquisition. There's no derived ID to trust instead.
+
+## Packets the log can't account for
+
+Every packet must be a logged iteration, in order. An acquisition can hold others: those of the session before, if imaging
+ran on across two logs, or one sent twice in a trial that was never logged. Such an acquisition is refused. If you know
+which packets belong to the log, `--packets FIRST:STOP` (`packet_range=` in Python) aligns on those rows of
+`scanimage_i2c_packets` only. They get every check. The file keeps all packets, the others have no elapsed time and label
+no frame, and the alignment row `fit.packet_range` records the choice.
