@@ -204,3 +204,42 @@ def split_stack(paths, folder, rois, zs=(10,), lag=0.001, keep_tags=False, softw
             lag_steps += 1
             row += roi["rows"] + FLYBACK_ROWS
     return written
+
+
+def embedded_settings(rows=8, cols=4, **overrides):
+    """The settings ScanImage 5.1 repeats in every page's ImageDescription, for a movie of one plane."""
+    values = {
+        "TIFF_FORMAT_VERSION": "1",
+        "VERSION_MAJOR": "'5.1'",
+        "hChannels.channelSave": "1",
+        "hFastZ.enable": "false",
+        "hFastZ.numVolumes": "1",
+        "hRoiManager.linePeriod": "6.3e-05",
+        "hRoiManager.linesPerFrame": str(rows),
+        "hRoiManager.pixelsPerLine": str(cols),
+        "hRoiManager.scanFramePeriod": "0.02",
+        "hRoiManager.scanFrameRate": "50",
+        "hRoiManager.scanVolumeRate": "50",
+        "hScan2D.logAverageFactor": "1",
+        "hScan2D.logFramesPerFile": "4",
+        "hStackManager.framesPerSlice": "1e+11",
+        "hStackManager.numSlices": "1",
+        "hStackManager.zs": "0",
+        **overrides,
+    }
+    return "".join(f"scanimage.SI.{key} = {value}\n" for key, value in values.items())
+
+
+def write_embedded_acquisition(folder, n_frames, frames_per_file=4, *, rows=8, cols=4, packets=None, settings=None, stem="mouse_00001"):
+    """A ScanImage 5.1 acquisition: settings in every page, no Software or Artist tag, and pages of several strips.
+    `settings(frame_number)` gives one page's settings."""
+    settings = settings or (lambda number: embedded_settings(rows, cols))
+    paths = []
+    for file_index, start in enumerate(range(1, n_frames + 1, frames_per_file), start=1):
+        path = folder / f"{stem}_{file_index:05d}.tif"
+        with tifffile.TiffWriter(path, bigtiff=True) as writer:
+            for number in range(start, min(start + frames_per_file, n_frames + 1)):
+                text = description(number, i2c_text=i2c(*(packets or {}).get(number, ())), extra=settings(number))
+                writer.write(frame_pixels(number, rows, cols), description=text, software=False, rowsperstrip=2, contiguous=False, metadata=None)
+        paths.append(path)
+    return paths

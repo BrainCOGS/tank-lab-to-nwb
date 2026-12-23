@@ -181,6 +181,18 @@ def test_a_trimmed_sorting_is_refused(session):
         check_sample_origin(read_sorting(session["sorter"]), open_stream(next(session["raw"].glob("*_imec0/*.ap.bin"))))
 
 
+def test_a_sorting_that_read_one_channel_too_few_is_named_as_such(tmp_path):
+    # Found on ten sortings from June and July 2022: the file's 385 channels were read as 384, so all channels were mixed up.
+    from types import SimpleNamespace
+
+    from tank_lab_to_nwb.ephys.convert import check_sample_origin
+
+    stream = SimpleNamespace(n_samples=144_370_613, n_channels=385, bin_path=tmp_path / "x.ap.bin")
+    probe = SimpleNamespace(folder=tmp_path, sample_origin="raw", n_sorted_samples=(144_713_601, 144_779_200))
+    with pytest.raises(SampleOriginError, match="385 channels are read as 384.*sorted again"):
+        check_sample_origin(probe, stream)
+
+
 def test_old_digital_word_sessions_are_refused(session):
     with pytest.raises(SessionSyncError, match="digital-word"):
         build_session_sync(session["raw"], session["log"], file="log.mat", session_date="2021-05-06")

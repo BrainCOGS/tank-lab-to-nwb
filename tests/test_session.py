@@ -292,7 +292,7 @@ class TestLossless:
 
     def test_empty_in_a_scalar_field_without_a_rule_fails(self):
         with pytest.raises(ConversionError, match="iCueEntry"):
-            _normalize(make_log([make_block(make_trial(iCueEntry=np.zeros((0, 0), dtype="uint16")))]))
+            _normalize(make_log([make_block([make_trial(), make_trial(start=9.0, iCueEntry=np.zeros((0, 0), dtype="uint16"))])]))
 
     def test_wrong_width_fails(self):
         with pytest.raises(ConversionError, match="startPosition"):
@@ -1077,3 +1077,29 @@ class TestNumTrialsOfALogWithoutIt:
     def test_a_log_that_has_it_keeps_its_own_value(self):
         session = _normalize(make_log([make_block([make_trial()])], numTrials=scalar(7)))
         assert session.lab_meta["num_trials"] == 7 and session.corrections == []
+
+
+class TestOlderLogs:
+    def test_an_animal_that_is_only_a_name_is_refused_with_the_reason(self):
+        with pytest.raises(ConversionError, match="log.animal: holds only 'E30'.*protocol"):
+            _normalize(make_log(animal="E30"))
+
+    @pytest.mark.parametrize("name", ["iArmEntry", "trialID"])
+    def test_a_field_the_task_never_sets_is_left_out_and_listed(self, name):
+        trials = [make_trial(start=1.0, **{name: np.zeros((0, 0))}), make_trial(start=9.0, **{name: np.zeros((0, 0))})]
+        session = _normalize(make_log([make_block(trials)]))
+        assert name not in _names(session.trials)
+        assert "never sets it" in session.coverage.omitted[f"log.block.trial.{name}"]
+
+    def test_a_field_empty_in_only_some_trials_is_still_refused(self):
+        trials = [make_trial(start=1.0, iArmEntry=np.zeros((0, 0))), make_trial(start=9.0)]
+        with pytest.raises(ConversionError, match="row 0: is empty"):
+            _normalize(make_log([make_block(trials)]))
+
+    def test_a_repository_of_minus_one_means_an_empty_file(self):
+        session = _normalize(make_log(version=make_version(repository=scalar(-1.0))))
+        assert "never set" in session.coverage.omitted["log.version.repository"]
+
+    def test_any_other_number_as_repository_is_refused(self):
+        with pytest.raises(LossyConversionError):
+            _normalize(make_log(version=make_version(repository=scalar(3.0))))
