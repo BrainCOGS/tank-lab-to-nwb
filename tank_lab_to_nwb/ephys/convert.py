@@ -129,6 +129,15 @@ def _rows_table(name, description, rows):
     ])
 
 
+def _length_reason(bounds, stream):
+    """Why the sorter may have read another number of samples than the raw file has."""
+    saved = stream.n_channels
+    if bounds[0] <= stream.n_samples * saved // (saved - 1) <= bounds[1]:
+        return (f"That is the length the file has when its {saved} channels are read as {saved - 1}, which mixes up all channels: "
+                "if so, this sorting is unusable, and the recording has to be sorted again.")
+    return "A trimmed or concatenated input moves sample 0, and nothing here says by how much."
+
+
 def check_sample_origin(sorted_probe, stream, cut=False):
     """Refuse a sorting whose sample 0 can't be shown to be sample 0 of the raw AP file. Returns how it was shown.
 
@@ -139,7 +148,7 @@ def check_sample_origin(sorted_probe, stream, cut=False):
         raise UnrecordedOriginError(f"{sorted_probe.folder}: nothing says which binary was sorted or how many samples it had, so its spike samples can't be put on the raw file's clock")
     if bounds is not None and not bounds[0] <= stream.n_samples <= bounds[1]:
         told = f"{bounds[0]} samples" if bounds[0] == bounds[1] else f"{bounds[0]} to {bounds[1]} samples"
-        raise SampleOriginError(f"{sorted_probe.folder}: the sorter read {told}, but {stream.bin_path.name} has {stream.n_samples}. A trimmed or concatenated input moves sample 0, and nothing here says by how much.")
+        raise SampleOriginError(f"{sorted_probe.folder}: the sorter read {told}, but {stream.bin_path.name} has {stream.n_samples}. {_length_reason(bounds, stream)}")
     last = max((int(train[-1]) for train in sorted_probe.spike_samples if train.size), default=0)
     past = ""
     if last >= stream.n_samples:

@@ -43,6 +43,9 @@ _AUX_FIELDS = ("auxTrigger0", "auxTrigger1", "auxTrigger2", "auxTrigger3")
 _KNOWN_FIELDS = {*_INTEGER_FIELDS, *_FLOAT_FIELDS, *_AUX_FIELDS, "epoch", "I2CData"}
 
 
+_EMBEDDED = "scanimage.SI."
+
+
 class ScanImageError(ValueError):
     """These TIFFs can't be read without losing or misplacing something."""
 
@@ -144,6 +147,15 @@ class Acquisition:
         return (self.frames["frame_number"] - 1) % self.layout.n_planes
 
 
+def split_embedded_settings(description):
+    """(the frame's own header, the settings as later versions write them in the Software tag) of a ScanImage 5 page.
+
+    ScanImage 5 has no Software or Artist tag: each page's ImageDescription repeats every setting as `scanimage.SI. ...`."""
+    lines = description.splitlines()
+    settings = [line for line in lines if line.startswith(_EMBEDDED)]
+    return "\n".join(line for line in lines if not line.startswith(_EMBEDDED)), "\n".join(line[len("scanimage."):] for line in settings)
+
+
 def _header_values(software):
     values = {}
     for line in software.splitlines():
@@ -173,6 +185,21 @@ def _rois(artist, where):
     except (ValueError, KeyError, TypeError) as error:
         raise ScanImageError(f"{where}: can't read the ROI group from the Artist tag") from error
     return group if isinstance(group, list) else [group]
+
+
+def _settings_2018a(values, where):
+    """ScanImage 2018a settings under the names later versions use. Only a single plane has been checked."""
+    if "SI.hStackManager.actualNumSlices" in values or values.get("SI.VERSION_MAJOR", "").strip("'") != "2018a":
+        return values
+    if _number(values, "hFastZ.numFramesPerVolume", where) != 1 or _number(values, "hStackManager.framesPerSlice", where) != 1:
+        raise ScanImageError(f"{where}: ScanImage 2018a stacks of several planes aren't handled yet")
+    # hStackManager.numSlices stays at the last stack's setting here, so it says nothing about this movie.
+    return {
+        **values,
+        "SI.hStackManager.actualNumSlices": "1",
+        "SI.hStackManager.numFramesPerVolumeWithFlyback": "1",
+        "SI.hStackManager.numVolumes": _required(values, "hFastZ.numVolumes", where),
+    }
 
 
 def _common_settings(values, where):
@@ -266,9 +293,46 @@ def _saved_channels(values, where):
     return tuple(map(int, channels))
 
 
+def _embedded_layout(values, where):
+    """The layout of a ScanImage 5 movie of one plane. Its header has no ROI geometry in micrometers, so none is given."""
+    if _required(values, "VERSION_MAJOR", where).strip("'") != "5.1":
+        raise ScanImageError(f"{where}: ScanImage {_required(values, 'VERSION_MAJOR', where)} keeps its settings in each page, and only 5.1 has been checked")
+    if _required(values, "hFastZ.enable", where) not in ("false", "0") or _number(values, "hStackManager.numSlices", where) != 1:
+        raise ScanImageError(f"{where}: ScanImage 5.1 stacks of several planes aren't handled yet")
+    if _number(values, "hScan2D.logAverageFactor", where) != 1:
+        raise ScanImageError(f"{where}: hScan2D.logAverageFactor is {_required(values, 'hScan2D.logAverageFactor', where)}; only 1 is supported")
+    channels = _saved_channels(values, where)
+    if channels != (1,):
+        raise ScanImageError(f"{where}: ScanImage 5.1 files with two saved channels aren't handled yet")
+    zs = tuple(float(z) for z in _required(values, "hStackManager.zs", where).strip("[]").replace(";", " ").split())
+    if len(zs) != 1:
+        raise ScanImageError(f"{where}: hStackManager.zs lists {len(zs)} depths for 1 plane")
+    rows, columns = (int(_number(values, name, where)) for name in ("hRoiManager.linesPerFrame", "hRoiManager.pixelsPerLine"))
+    return Layout(
+        n_planes=1,
+        zs_um=zs,
+        frame_shape=(rows, columns),
+        frame_rate=_number(values, "hRoiManager.scanFrameRate", where),
+        frame_period=_number(values, "hRoiManager.scanFramePeriod", where),
+        volume_rate=_number(values, "hRoiManager.scanVolumeRate", where),
+        line_period=_number(values, "hRoiManager.linePeriod", where),
+        field_of_view_um=None,
+        pixel_size_um=None,
+        version=_required(values, "VERSION_MAJOR", where),
+        frames_per_file=_number(values, "hScan2D.logFramesPerFile", where),
+        n_volumes=_number(values, "hStackManager.framesPerSlice", where) * _number(values, "hFastZ.numVolumes", where),
+        channels=channels,
+        rois=(Roi(1, "ROI01", 0, (0, rows)),),
+        flyback_rows={0: ()},
+    )
+
+
 def _layout(software, artist, where, page_shape=None):
     """Read the layout of a stack's pages, including the saved channel order."""
     values = _header_values(software)
+    if not artist and values.get("SI.TIFF_FORMAT_VERSION") == "1":
+        return _embedded_layout(values, where)
+    values = _settings_2018a(values, where)
     n_planes, zs = _common_settings(values, where)
     raw_rois = _rois(artist, where)
     mroi = _required(values, "hRoiManager.mroiEnable", where) in ("1", "true")
@@ -347,9 +411,10 @@ def _read_file(path, need_metadata=True):
             raise ScanImageError(f"{path.name}: no pages")
         first = tif.pages[0]
         tags = first.tags
-        if need_metadata and ("Software" not in tags or "Artist" not in tags):
+        settings = split_embedded_settings(first.description)[1] if "Artist" not in tags else ""
+        if need_metadata and not settings and ("Software" not in tags or "Artist" not in tags):
             raise ScanImageError(f"{path.name}: no ScanImage metadata, so this isn't an original acquisition file")
-        software = tags["Software"].value if "Software" in tags else ""
+        software = settings or (tags["Software"].value if "Software" in tags else "")
         artist = tags["Artist"].value if "Artist" in tags else ""
         values = _header_values(software)
         # Older split TIFFs may have a generic Software tag written by the TIFF library.
@@ -362,11 +427,19 @@ def _read_file(path, need_metadata=True):
         shape, dtype = first.shape, np.dtype(first.dtype).newbyteorder(tif.byteorder)
         for page_index, page in enumerate(tif.pages):
             where = f"{path.name} page {page_index}"
-            if page.compression != 1 or len(page.dataoffsets) != 1 or page.shape != shape or page.dtype != first.dtype:
-                raise ScanImageError(f"{where}: expected one uncompressed strip of shape {shape}")
-            if page.dataoffsets[0] + page.databytecounts[0] > file_size:
+            # ScanImage 5.1 saves a page as 64 strips, one right after the other.
+            starts, sizes = np.asarray(page.dataoffsets, dtype="int64"), np.asarray(page.databytecounts, dtype="int64")
+            in_one_piece = starts.size and np.array_equal(starts[1:], (starts + sizes)[:-1]) and sizes.sum() == first.size * first.dtype.itemsize
+            if page.compression != 1 or not in_one_piece or page.shape != shape or page.dtype != first.dtype:
+                raise ScanImageError(f"{where}: expected uncompressed pixels in one piece, of shape {shape}")
+            if starts[-1] + sizes[-1] > file_size:
                 raise ScanImageError(f"{where}: the file is cut off inside this frame")
-            fields = _parse_frame_header(page.description, where)
+            header = page.description
+            if settings:
+                header, here = split_embedded_settings(header)
+                if here != settings:
+                    raise ScanImageError(f"{where}: its ScanImage settings differ from the first page's")
+            fields = _parse_frame_header(header, where)
             if page_index % len(channels):
                 if fields != frame_header:
                     raise ScanImageError(f"{where}: channel 2 header differs from channel 1 for this frame")

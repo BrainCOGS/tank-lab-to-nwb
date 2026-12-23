@@ -5,7 +5,7 @@ import pytest
 import tifffile
 
 from tank_lab_to_nwb.imaging.scanimage import ScanImageError, read_acquisition, read_frames
-from tests.synthetic_tiff import artist, description, frame_pixels, software, write_acquisition
+from tests.synthetic_tiff import artist, description, embedded_settings, frame_pixels, mroi_software, software, write_acquisition, write_embedded_acquisition, write_stack
 
 
 def test_frames_are_numbered_across_files_in_order(tmp_path):
@@ -298,3 +298,74 @@ def test_rejects_broken_channel_pairs(tmp_path, other_frame, message):
             writer.write(frame_pixels(other_frame), description=description(other_frame), metadata=None)
     with pytest.raises(ScanImageError, match=message):
         read_acquisition([path])
+
+
+class TestSettingsInEachPage:
+    """ScanImage 5.1 (2017 to 2019 recordings) has no Software or Artist tag and saves a page as many strips."""
+
+    def test_frames_packets_and_pixels_are_read(self, tmp_path):
+        paths = write_embedded_acquisition(tmp_path, 6, packets={2: [(0.03, (1, 1, 7))]})
+        with tifffile.TiffFile(paths[0]) as tif:
+            assert len(tif.pages[0].dataoffsets) == 4
+        acquisition = read_acquisition(paths)
+        assert acquisition.frames["frame_number"].tolist() == [1, 2, 3, 4, 5, 6]
+        assert [acquisition.packets[name].tolist() for name in ("block", "trial", "iteration")] == [[1], [1], [7]]
+        np.testing.assert_array_equal(read_frames(acquisition, [0, 5]), [frame_pixels(1, 8, 4), frame_pixels(6, 8, 4)])
+        assert acquisition.layout.version == "'5.1'" and acquisition.layout.n_planes == 1
+        assert "SI.hRoiManager.scanFrameRate = 50" in acquisition.files[0].software
+
+    def test_no_size_is_invented(self, tmp_path):
+        acquisition = read_acquisition(write_embedded_acquisition(tmp_path, 2))
+        assert acquisition.layout.pixel_size_um is None and acquisition.fields[0].size_um is None
+
+    @pytest.mark.parametrize("override, message", [
+        ({"VERSION_MAJOR": "'5.2'"}, "only 5.1 has been checked"),
+        ({"hFastZ.enable": "true"}, "several planes"),
+        ({"hStackManager.numSlices": "3"}, "several planes"),
+        ({"hScan2D.logAverageFactor": "2"}, "only 1 is supported"),
+        ({"hChannels.channelSave": "[1;2]"}, "channel"),
+    ])
+    def test_what_was_not_checked_is_refused(self, tmp_path, override, message):
+        paths = write_embedded_acquisition(tmp_path, 2, settings=lambda number: embedded_settings(**override))
+        with pytest.raises(ScanImageError, match=message):
+            read_acquisition(paths)
+
+    def test_settings_that_change_between_pages_are_refused(self, tmp_path):
+        paths = write_embedded_acquisition(tmp_path, 3, settings=lambda number: embedded_settings(**{"hRoiManager.scanFrameRate": str(50 + number // 3)}))
+        with pytest.raises(ScanImageError, match="page 2: its ScanImage settings differ"):
+            read_acquisition(paths)
+
+
+def _software_2018a(**overrides):
+    absent = dict.fromkeys(("SI.hStackManager.actualNumSlices", "SI.hStackManager.numFramesPerVolumeWithFlyback", "SI.hStackManager.numVolumes"))
+    return mroi_software(**{
+        **absent, "SI.VERSION_MAJOR": "'2018a'", "SI.hFastZ.enable": "true", "SI.hFastZ.numFramesPerVolume": "1",
+        "SI.hFastZ.numVolumes": "100000", "SI.hStackManager.numSlices": "500", **overrides,
+    })
+
+
+class TestScanImage2018a:
+    """2018a has no actualNumSlices, and its volume settings are under hFastZ."""
+
+    rois = [{"rows": 3}, {"rows": 3}]
+
+    def test_reads_a_movie_of_one_plane_with_several_rois(self, tmp_path):
+        layout = read_acquisition(write_stack(tmp_path, 6, self.rois, software_text=_software_2018a())).layout
+        assert (layout.n_planes, layout.n_volumes, layout.version) == (1, 100000, "'2018a'")
+        assert [roi.rows for roi in layout.rois] == [(0, 3), (5, 8)]
+
+    @pytest.mark.parametrize("override", [{"SI.hFastZ.numFramesPerVolume": "2"}, {"SI.hStackManager.framesPerSlice": "3"}])
+    def test_refuses_a_stack(self, tmp_path, override):
+        paths = write_stack(tmp_path, 6, self.rois, software_text=_software_2018a(**override))
+        with pytest.raises(ScanImageError, match="2018a stacks of several planes"):
+            read_acquisition(paths)
+
+    def test_refuses_several_depths(self, tmp_path):
+        paths = write_stack(tmp_path, 6, self.rois, software_text=_software_2018a(**{"SI.hStackManager.zs": "[10 50]"}))
+        with pytest.raises(ScanImageError, match="lists 2 depths for 1 plane"):
+            read_acquisition(paths)
+
+    def test_other_versions_without_the_plane_count_are_still_refused(self, tmp_path):
+        paths = write_stack(tmp_path, 6, self.rois, software_text=_software_2018a(**{"SI.VERSION_MAJOR": "'2019a'"}))
+        with pytest.raises(ScanImageError, match="no hStackManager.actualNumSlices"):
+            read_acquisition(paths)

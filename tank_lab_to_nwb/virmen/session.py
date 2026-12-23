@@ -25,6 +25,11 @@ ANIMAL = "log.animal."
 ABSENT = object()
 UNREGISTERED = "Not in the field registry; placed automatically by level and shape."
 # Struct fields the training GUI leaves as '' or its popup default 1 when nothing is set.
+# The value a log holds where an optional attribute was never set.
+_UNSET_ATTRIBUTES = {
+    "log.version.repository": lambda value: value == -1,  # ExperimentLog reads the repository file with fgetl, which gives -1 for an empty file
+    ANIMAL + "stimulusSet": lambda value: np.isnan(value),
+}
 _UNSET_AS_ONE = {ANIMAL + "softwareParams", ANIMAL + "stimulationProtocol"}
 _CELL_STRUCTURES = {ANIMAL + "mainDrawMethod", ANIMAL + "warmupDrawMethod", TRIAL + "stimulusTable"}
 _RAW_CHOICES = {1: "L", 2: "R"}
@@ -359,6 +364,9 @@ class _Normalizer:
                         self.fail(field.path, "is missing", row)
                     strings[row] = self.text_value(field, cell, row)
                 return [Column(name, field.dtype, field.doc, self.coerce(strings, field))]
+            if cells and not field.required and field.transform is None and all(cell is not ABSENT and _is_empty(cell) for cell in cells):
+                self.coverage.omitted[field.path] = f"{name} is empty in every row of this session: this task never sets it."
+                return []
             arrays = [self.scalar_array(field, cell, row) for row, cell in enumerate(cells)]
             data = np.concatenate(arrays) if arrays else np.zeros(0)
             return [Column(name, field.dtype, field.doc, self.coerce(data, field))]
@@ -590,6 +598,10 @@ class _Normalizer:
             if field.destination != destination:
                 continue
             stored = values_of(field)
+            unset = _UNSET_ATTRIBUTES.get(field.path)
+            if unset and isinstance(stored, np.ndarray) and stored.dtype.kind in "fiu" and stored.size == 1 and unset(stored.item()):
+                self.coverage.omitted[field.path] = f"{field.name} was never set: the log holds {stored.item():g}."
+                continue
             value = self.attribute(field, stored)
             if value is ABSENT and stored is not ABSENT:
                 self.coverage.omitted[field.path] = f"{field.name} is empty in this session."
@@ -605,6 +617,8 @@ class _Normalizer:
     # ---- the session ----
 
     def normalize(self):
+        if not isinstance(self.log["animal"], dict):  # some logs from 2016 and early 2017
+            self.fail("log.animal", f"holds only {self.log['animal']!r}, not the animal's settings, so the protocol this session ran isn't recorded")
         log = self.log
         versions = records(log["version"])
         self.version = versions[0]

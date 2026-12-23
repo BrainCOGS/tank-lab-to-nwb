@@ -74,7 +74,9 @@ def _read_headers(tiff_paths):
                 text = page.description
                 if page_index == 0:
                     tags = page.tags
-                    files.append(dict(file_name=path.name, software=tags["Software"].value if "Software" in tags else "", artist=tags["Artist"].value if "Artist" in tags else "", n_frames=0))
+                    # ScanImage 5 has neither tag and repeats its settings in each page.
+                    embedded = "" if "Artist" in tags else "\n".join(re.findall(r"^scanimage\.(SI\..*?)\r?$", text, re.MULTILINE))
+                    files.append(dict(file_name=path.name, software=embedded or (tags["Software"].value if "Software" in tags else ""), artist=tags["Artist"].value if "Artist" in tags else "", n_frames=0))
                     channels = (
                         2
                         if re.search(
