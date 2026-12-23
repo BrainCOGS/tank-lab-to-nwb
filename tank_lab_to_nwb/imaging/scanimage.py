@@ -187,6 +187,21 @@ def _rois(artist, where):
     return group if isinstance(group, list) else [group]
 
 
+def _settings_2018a(values, where):
+    """ScanImage 2018a settings under the names later versions use. Only a single plane has been checked."""
+    if "SI.hStackManager.actualNumSlices" in values or values.get("SI.VERSION_MAJOR", "").strip("'") != "2018a":
+        return values
+    if _number(values, "hFastZ.numFramesPerVolume", where) != 1 or _number(values, "hStackManager.framesPerSlice", where) != 1:
+        raise ScanImageError(f"{where}: ScanImage 2018a stacks of several planes aren't handled yet")
+    # hStackManager.numSlices stays at the last stack's setting here, so it says nothing about this movie.
+    return {
+        **values,
+        "SI.hStackManager.actualNumSlices": "1",
+        "SI.hStackManager.numFramesPerVolumeWithFlyback": "1",
+        "SI.hStackManager.numVolumes": _required(values, "hFastZ.numVolumes", where),
+    }
+
+
 def _common_settings(values, where):
     """The settings every page layout shares."""
     n_planes = int(_number(values, "hStackManager.actualNumSlices", where))
@@ -317,6 +332,7 @@ def _layout(software, artist, where, page_shape=None):
     values = _header_values(software)
     if not artist and values.get("SI.TIFF_FORMAT_VERSION") == "1":
         return _embedded_layout(values, where)
+    values = _settings_2018a(values, where)
     n_planes, zs = _common_settings(values, where)
     raw_rois = _rois(artist, where)
     mroi = _required(values, "hRoiManager.mroiEnable", where) in ("1", "true")
